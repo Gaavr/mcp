@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Shared test support: a recording mock Moonraker server.
 
 use std::io::{Read, Write};
@@ -42,11 +44,19 @@ impl KlipperState {
 pub struct RecordedRequest {
     pub method: String,
     pub path: String,
+    pub headers: Vec<(String, String)>,
 }
 
 impl RecordedRequest {
     pub fn is_telemetry(&self) -> bool {
         self.path.starts_with("/printer/objects/")
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -120,10 +130,12 @@ impl Drop for MockServer {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: KlipperState, log: &Log) {
+fn prepare_stream(stream: &TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+}
 
+fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 512];
     loop {
@@ -135,22 +147,37 @@ fn handle_connection(mut stream: TcpStream, state: KlipperState, log: &Log) {
                     break;
                 }
             }
-            Err(_) => return,
+            Err(_) => return None,
         }
     }
 
     let request = String::from_utf8_lossy(&buffer);
-    let Some(line) = request.lines().next() else {
-        return;
-    };
+    let mut lines = request.lines();
+    let line = lines.next()?;
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
     let path = parts.next().unwrap_or_default().to_string();
+    let headers = lines
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
 
-    log.lock().expect("lock request log").push(RecordedRequest {
-        method: method.clone(),
-        path: path.clone(),
-    });
+    Some(RecordedRequest {
+        method,
+        path,
+        headers,
+    })
+}
+
+fn handle_connection(mut stream: TcpStream, state: KlipperState, log: &Log) {
+    prepare_stream(&stream);
+    let Some(recorded) = read_request(&mut stream) else {
+        return;
+    };
+    let method = recorded.method.clone();
+    let path = recorded.path.clone();
+    log.lock().expect("lock request log").push(recorded);
 
     let route = path.split('?').next().unwrap_or_default();
     let (status, body) = response_for(method.as_str(), route, state);
@@ -230,4 +257,137 @@ pub fn http_get(base_url: &str, path: &str) -> (u16, String) {
         .map(|(_, body)| body.to_string())
         .unwrap_or_default();
     (status, body)
+}
+
+/// One response produced by a [`ScriptedServer`].
+#[derive(Debug, Clone)]
+pub struct ScriptedResponse {
+    pub status: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub delay: Duration,
+}
+
+impl ScriptedResponse {
+    pub fn json(status: &str, body: impl Into<String>) -> Self {
+        Self {
+            status: status.to_string(),
+            headers: Vec::new(),
+            body: body.into(),
+            delay: Duration::ZERO,
+        }
+    }
+
+    pub fn redirect(location: impl Into<String>) -> Self {
+        Self {
+            status: "302 Found".to_string(),
+            headers: vec![("Location".to_string(), location.into())],
+            body: String::new(),
+            delay: Duration::ZERO,
+        }
+    }
+
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+}
+
+/// Local HTTP server whose responses are scripted per test.
+pub struct ScriptedServer {
+    addr: SocketAddr,
+    log: Log,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ScriptedServer {
+    pub fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&RecordedRequest) -> ScriptedResponse + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind scripted server to an ephemeral port");
+        let addr = listener.local_addr().expect("scripted server address");
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let thread_log = Arc::clone(&log);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let handler = Arc::new(handler);
+        let thread_handler = Arc::clone(&handler);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if thread_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                match stream {
+                    Ok(stream) => handle_scripted_connection(stream, &thread_log, &*thread_handler),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            log,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.log.lock().expect("lock request log").clone()
+    }
+}
+
+impl Drop for ScriptedServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_scripted_connection<F>(mut stream: TcpStream, log: &Log, handler: &F)
+where
+    F: Fn(&RecordedRequest) -> ScriptedResponse,
+{
+    prepare_stream(&stream);
+    let Some(recorded) = read_request(&mut stream) else {
+        return;
+    };
+    let response = handler(&recorded);
+    log.lock().expect("lock request log").push(recorded);
+
+    if !response.delay.is_zero() {
+        thread::sleep(response.delay);
+    }
+
+    let mut head = format!(
+        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        response.body.len()
+    );
+    if !response
+        .headers
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("content-type"))
+    {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    for (key, value) in &response.headers {
+        head.push_str(&format!("{key}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    head.push_str(&response.body);
+
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.flush();
 }
