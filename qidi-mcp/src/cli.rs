@@ -185,7 +185,11 @@ fn profiles_output(args: &ProfileListArgs) -> Result<ProfileList, Error> {
 
 fn config_path(configured: Option<PathBuf>) -> PathBuf {
     configured
-        .or_else(|| std::env::var_os("QIDIC_CONFIG").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("QIDIC_CONFIG")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH))
 }
 

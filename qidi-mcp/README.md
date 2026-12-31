@@ -2,19 +2,107 @@
 
 An independent project for QIDI printers, unaffiliated with QIDI Tech.
 
-**Planning stage.** The planned Rust executable `qidic` will provide a CLI
-and an MCP server over stdio on macOS and Linux. No executable is available yet.
+`qidic` is a read-only Rust executable for macOS and Linux. It provides a CLI
+and an MCP server over stdio. Printer status queries target Moonraker on a Q2
+Combo, and local profile inspection reads QIDI Studio and OrcaSlicer presets.
+Printer access and profile inspection work independently. QIDI Box support
+requires verification; see the [implementation research](docs/research.md).
 
-The first milestone targets read-only status queries on a Q2 Combo and local
-profile inspection for QIDI Studio and OrcaSlicer. Printer access and profile
-inspection should work independently. QIDI Box support requires verification.
+## Build locally
 
-## Development
+Install Rust 1.89 or newer (edition 2024; the locked dependency versions
+require 1.89) and run from a clean checkout:
 
-With Node.js 24 and npm, run `npm ci`, then `npx openspec validate --all --strict`.
-See [the CLI specification](openspec/specs/cli/spec.md).
+```sh
+cargo build --locked
+cargo test --locked
+cargo run --locked -- --help
+```
+
+The executable is written to `target/debug/qidic` for development. Use
+`cargo build --locked --release` for `target/release/qidic`. Formatting and lint
+checks match CI:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+```
+
+The OpenSpec check requires Node.js 24 and npm:
+
+```sh
+npm ci
+npx openspec validate --all --strict
+```
+
+## Configuration
+
+`qidic` reads a local TOML file. `--config PATH` selects it; otherwise
+`QIDIC_CONFIG` is used, then `./qidic.toml` in the current directory.
+Configuration is local and is never sent to MCP clients. Store your file at the
+ignored repository-root `config.toml` or outside the checkout; a repository-root
+`qidic.toml` is not ignored and may hold an API key. See
+[configuration](docs/configuration.md) for every field, validation rule and
+error type, and [the example](examples/qidic.toml).
+
+```toml
+[printer]
+base_url = "http://192.0.2.10:7125"
+timeout_ms = 5000
+
+[profiles]
+orca_slicer_roots = ["/absolute/path/to/slicer/profiles"]
+```
+
+## Usage
+
+```sh
+# Printer status as text or JSON; no slicer needs to be installed.
+qidic status --config config.toml
+qidic status --json --config config.toml
+
+# Offline local profile listing; no network call is made.
+qidic profiles list --config config.toml
+qidic profiles list --json --config config.toml
+
+# MCP server over stdio (stdout carries protocol messages only).
+qidic serve --config config.toml
+```
+
+Both output flags accept `--format text|json`; `--json` is a shortcut for
+`--format json`. Errors are written to stderr and exit with status 1. Profile
+diagnostics are written to stderr in text mode and included in the JSON
+listing.
+
+## Smoke test from a clean checkout
+
+With Rust installed and no printer or slicer, run:
+
+```sh
+cargo run --locked -- profiles list --config examples/qidic.toml
+cargo run --locked -- --version
+```
+
+The profile listing exits successfully with empty output because the example
+roots do not exist on a clean machine. For a full status smoke test, run the
+test suite, which uses a recording mock Moonraker server:
+
+```sh
+cargo test --locked
+```
+
+## Codex and OpenCode
+
+Ready-to-copy configuration snippets are in [examples](examples) and explained
+in [MCP client setup](docs/clients.md). Build the binary first, then point the
+client at its absolute path and an absolute configuration file path.
+
+## Documentation
+
+- [CLI specification](openspec/specs/cli/spec.md)
+- [Local configuration](docs/configuration.md)
+- [MCP client setup for Codex and OpenCode](docs/clients.md)
+- [Profile roots](docs/profile-roots.md)
+- [Implementation research](docs/research.md)
 
 Use English for documentation, specifications, issues, code comments and commit messages.
-
-See the [implementation research](docs/research.md) for proposed milestones and open questions,
-and [profile roots](docs/profile-roots.md) for verified slicer locations and explicit root configuration.

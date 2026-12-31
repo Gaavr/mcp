@@ -1,0 +1,5 @@
+# Add to ~/.codex/config.toml and replace both absolute paths.
+# Build first: cargo build --locked --release
+[mcp_servers.qidic]
+command = "/absolute/path/to/qidi-mcp/target/release/qidic"
+args = ["serve", "--config", "/absolute/path/to/qidic.toml"]

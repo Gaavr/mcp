@@ -1,0 +1,23 @@
+# Example local configuration for qidic.
+# Copy to config.toml at the repository root (ignored by git) or to a path
+# outside the checkout, then replace the placeholder paths. Do not commit a
+# file containing a real API key.
+# See docs/configuration.md for every field and validation rule.
+
+[printer]
+# Documentation address from TEST-NET-1; replace with your printer's Moonraker URL.
+base_url = "http://192.0.2.10:7125"
+# Omit api_key unless Moonraker requires authentication.
+# api_key = "replace-with-local-moonraker-key"
+timeout_ms = 5000
+
+[profiles]
+# Non-empty lists replace automatic discovery for that slicer.
+# Entries must be absolute paths; missing paths are ignored.
+qidi_studio_roots = [
+  "/absolute/path/to/qidi/resources/profiles",
+  "/absolute/path/to/QIDIStudio/user/default",
+]
+orca_slicer_roots = [
+  "/absolute/path/to/OrcaSlicer/user/default",
+]
