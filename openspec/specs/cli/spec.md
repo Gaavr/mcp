@@ -2,27 +2,27 @@
 
 ## Purpose
 
-Единая точка входа для терминала и MCP на macOS и Linux.
+Provide one executable for terminal users and MCP clients on macOS and Linux.
 
 ## Requirements
 
-### Requirement: Независимый доступ к принтеру
-Команда `qidic status` SHALL читать состояние настроенного принтера без запуска слайсера.
+### Requirement: Independent printer access
+`qidic status` SHALL read the configured printer's status without launching a slicer.
 
-#### Scenario: Слайсер отсутствует
-- **WHEN** принтер доступен и пользователь вызывает `qidic status` без установленного слайсера
-- **THEN** команда выводит состояние принтера и завершает работу с кодом 0
+#### Scenario: No slicer installed
+- **WHEN** the printer is reachable and the user runs `qidic status` without a slicer installed
+- **THEN** the command prints the printer status and exits with code 0
 
-### Requirement: Транспорт MCP
-Команда `qidic serve` SHALL использовать stdio и оставлять stdout исключительно для сообщений MCP.
+### Requirement: MCP transport
+`qidic serve` SHALL use stdio and reserve stdout exclusively for MCP messages.
 
-#### Scenario: Диагностика при запуске
-- **WHEN** сервер выводит диагностическое сообщение
-- **THEN** сообщение попадает в stderr и отсутствует в stdout
+#### Scenario: Startup diagnostics
+- **WHEN** the server emits a diagnostic during startup
+- **THEN** the diagnostic appears on stderr only
 
-### Requirement: Локальные профили
-Команда `qidic profiles list` SHALL читать профили QIDI Studio и OrcaSlicer без подключения к принтеру.
+### Requirement: Local profiles
+`qidic profiles list` SHALL read QIDI Studio and OrcaSlicer profiles without connecting to a printer.
 
-#### Scenario: Принтер выключен
-- **WHEN** доступны локальные профили обоих слайсеров и принтер выключен
-- **THEN** команда перечисляет профили с указанием слайсера без изменения файлов
+#### Scenario: Printer offline
+- **WHEN** both slicers have local profiles and the printer is offline
+- **THEN** the command lists the profiles and their source slicers without modifying any files
