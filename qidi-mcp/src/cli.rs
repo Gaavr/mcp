@@ -4,8 +4,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::config::ConfigFile;
-use crate::model::{Error, PrinterStatus};
+use crate::model::{Error, PresetKind, PresetOrigin, PrinterStatus, ProfileList, Slicer};
 use crate::moonraker::MoonrakerClient;
+use crate::profiles::list_profiles;
+use crate::roots::RootEnvironment;
 
 const DEFAULT_CONFIG_PATH: &str = "qidic.toml";
 
@@ -25,10 +27,39 @@ pub struct Cli {
 enum Command {
     /// Print the configured printer status.
     Status(StatusArgs),
+    /// Inspect local slicer profiles without connecting to a printer.
+    Profiles(ProfilesArgs),
 }
 
 #[derive(Debug, clap::Args)]
 struct StatusArgs {
+    /// Path to the local TOML configuration file.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
+    /// Shortcut for `--format json`.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct ProfilesArgs {
+    #[command(subcommand)]
+    command: ProfilesCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfilesCommand {
+    /// List selectable local profiles for both supported slicers.
+    List(ProfileListArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct ProfileListArgs {
     /// Path to the local TOML configuration file.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -53,6 +84,9 @@ pub fn run() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Status(args)) => run_status(args),
+        Some(Command::Profiles(args)) => match args.command {
+            ProfilesCommand::List(args) => run_profiles_list(args),
+        },
         None => ExitCode::SUCCESS,
     }
 }
@@ -71,26 +105,66 @@ fn run_status(args: StatusArgs) -> ExitCode {
 }
 
 fn status_output(args: &StatusArgs) -> Result<String, Error> {
-    let path = args
-        .config
-        .clone()
-        .or_else(|| std::env::var_os("QIDIC_CONFIG").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
-    let printer = ConfigFile::new(path).printer()?;
+    let printer = ConfigFile::new(config_path(args.config.clone())).printer()?;
     let client = MoonrakerClient::new(&printer)?;
     let status = client.status()?;
 
-    let format = if args.json {
-        OutputFormat::Json
-    } else {
-        args.format
-    };
-    match format {
+    match output_format(args.format, args.json) {
         OutputFormat::Text => Ok(render_status_text(&status)),
         OutputFormat::Json => serde_json::to_string_pretty(&status).map_err(|_| Error::Internal {
             message: "could not serialize printer status".to_string(),
         }),
     }
+}
+
+fn run_profiles_list(args: ProfileListArgs) -> ExitCode {
+    match profiles_output(&args) {
+        Ok(list) => match output_format(args.format, args.json) {
+            OutputFormat::Text => {
+                let text = render_profiles_text(&list);
+                if !text.is_empty() {
+                    println!("{text}");
+                }
+                let diagnostics = render_profile_diagnostics_text(&list);
+                if !diagnostics.is_empty() {
+                    eprintln!("{diagnostics}");
+                }
+                ExitCode::SUCCESS
+            }
+            OutputFormat::Json => match serde_json::to_string_pretty(&list) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(_) => {
+                    eprintln!("Error [internal]: could not serialize profile listing");
+                    ExitCode::from(1)
+                }
+            },
+        },
+        Err(error) => {
+            eprintln!("Error [{}]: {error}", error.kind());
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn profiles_output(args: &ProfileListArgs) -> Result<ProfileList, Error> {
+    let profiles = ConfigFile::new(config_path(args.config.clone())).profiles()?;
+    let env = RootEnvironment::current().ok_or_else(|| Error::Internal {
+        message: "profile root discovery is unsupported on this platform".to_string(),
+    })?;
+    Ok(list_profiles(&profiles, &env))
+}
+
+fn config_path(configured: Option<PathBuf>) -> PathBuf {
+    configured
+        .or_else(|| std::env::var_os("QIDIC_CONFIG").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH))
+}
+
+fn output_format(format: OutputFormat, json: bool) -> OutputFormat {
+    if json { OutputFormat::Json } else { format }
 }
 
 fn render_status_text(status: &PrinterStatus) -> String {
@@ -110,6 +184,63 @@ fn render_status_text(status: &PrinterStatus) -> String {
         format_temperature(status.bed_temperature),
         format_temperature(status.chamber_temperature),
     )
+}
+
+fn render_profiles_text(list: &ProfileList) -> String {
+    list.presets
+        .iter()
+        .map(|preset| {
+            format!(
+                "{} {} {}: {} [{}]",
+                slicer_label(preset.slicer),
+                preset_kind_label(preset.kind),
+                origin_label(preset.origin),
+                preset.name,
+                preset.id
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_profile_diagnostics_text(list: &ProfileList) -> String {
+    list.diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let kind = diagnostic.kind.map(preset_kind_label).unwrap_or("source");
+            format!(
+                "Diagnostic ({} {} {} {}): {}",
+                slicer_label(diagnostic.slicer),
+                kind,
+                origin_label(diagnostic.origin),
+                diagnostic.id,
+                diagnostic.message
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn slicer_label(slicer: Slicer) -> &'static str {
+    match slicer {
+        Slicer::QidiStudio => "QIDI Studio",
+        Slicer::OrcaSlicer => "OrcaSlicer",
+    }
+}
+
+fn preset_kind_label(kind: PresetKind) -> &'static str {
+    match kind {
+        PresetKind::Machine => "machine",
+        PresetKind::Process => "process",
+        PresetKind::Filament => "filament",
+    }
+}
+
+fn origin_label(origin: PresetOrigin) -> &'static str {
+    match origin {
+        PresetOrigin::Bundled => "bundled",
+        PresetOrigin::User => "user",
+    }
 }
 
 fn format_temperature(value: Option<f64>) -> String {

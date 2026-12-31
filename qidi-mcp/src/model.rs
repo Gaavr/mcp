@@ -69,6 +69,29 @@ pub struct PresetSummary {
     pub name: String,
 }
 
+/// An indexing problem isolated to one source or preset entry.
+///
+/// Identities are relative to the profile root and never include absolute
+/// paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileDiagnostic {
+    pub slicer: Slicer,
+    pub origin: PresetOrigin,
+    pub kind: Option<PresetKind>,
+    pub id: String,
+    pub message: String,
+}
+
+/// Offline profile listing for both supported slicers.
+///
+/// Presets and diagnostics are in stable order and retain slicer identity for
+/// entries that share a display name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileList {
+    pub presets: Vec<PresetSummary>,
+    pub diagnostics: Vec<ProfileDiagnostic>,
+}
+
 /// Typed error model shared by services and transports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
