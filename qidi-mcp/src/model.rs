@@ -81,6 +81,7 @@ pub enum Error {
     Timeout { message: String },
     InvalidResponse { message: String },
     Preset { message: String },
+    Internal { message: String },
 }
 
 impl Error {
@@ -94,6 +95,7 @@ impl Error {
             Self::Timeout { .. } => "timeout",
             Self::InvalidResponse { .. } => "invalid_response",
             Self::Preset { .. } => "preset",
+            Self::Internal { .. } => "internal",
         }
     }
 
@@ -106,7 +108,8 @@ impl Error {
             | Self::Authentication { message }
             | Self::Timeout { message }
             | Self::InvalidResponse { message }
-            | Self::Preset { message } => message,
+            | Self::Preset { message }
+            | Self::Internal { message } => message,
         }
     }
 }

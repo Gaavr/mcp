@@ -2,9 +2,11 @@
 
 //! Shared test support: a recording mock Moonraker server.
 
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -501,4 +503,32 @@ where
 
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.flush();
+}
+
+/// Temporary TOML configuration directory removed on drop.
+pub struct TempConfig {
+    path: PathBuf,
+    dir: PathBuf,
+}
+
+impl TempConfig {
+    pub fn new(contents: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("qidi-mcp-test-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp config dir");
+        let path = dir.join("config.toml");
+        fs::write(&path, contents).expect("write temp config");
+        Self { path, dir }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempConfig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }

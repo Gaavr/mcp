@@ -11,7 +11,7 @@
 - [x] 2.2 Implement server info and object discovery with deadlines. Test authentication failure, malformed JSON, redirects and timeouts.
 - [x] 2.3 Query supported print, progress and temperature fields. Test missing sensors and zero progress separately.
 - [x] 2.4 Assert every recorded request uses GET and an allowed route. Fail tests on writes, uploads or redirects to another host.
-- [ ] 2.5 Wire qidic status to text and JSON output. Test success without a slicer and nonzero exit on connection failure.
+- [x] 2.5 Wire qidic status to text and JSON output. Test success without a slicer and nonzero exit on connection failure.
 
 ## 3. Offline profiles (parallel with section 2)
 

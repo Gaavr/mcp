@@ -178,6 +178,12 @@ fn errors_round_trip_with_typed_kinds() {
             },
             "preset",
         ),
+        (
+            Error::Internal {
+                message: "serialization failed".to_string(),
+            },
+            "internal",
+        ),
     ];
 
     for (error, kind) in errors {

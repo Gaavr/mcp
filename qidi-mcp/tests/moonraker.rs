@@ -1,44 +1,15 @@
 mod support;
 
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use qidi_mcp::config::{ConfigFile, PrinterConfig};
 use qidi_mcp::model::{Error, Readiness};
 use qidi_mcp::moonraker::MoonrakerClient;
-use support::{KlipperState, MockServer, ScriptedResponse, ScriptedServer};
+use support::{KlipperState, MockServer, ScriptedResponse, ScriptedServer, TempConfig};
 
 const SERVER_INFO_JSON: &str = r#"{"result":{"klippy_connected":true,"klippy_state":"ready","warnings":[],"failed_components":[]}}"#;
 const OBJECT_LIST_JSON: &str =
     r#"{"result":{"objects":["print_stats","virtual_sdcard","extruder","heater_bed"]}}"#;
-
-struct TempConfig {
-    path: PathBuf,
-    dir: PathBuf,
-}
-
-impl TempConfig {
-    fn new(contents: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "qidi-mcp-moonraker-test-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp config dir");
-        let path = dir.join("config.toml");
-        fs::write(&path, contents).expect("write temp config");
-        Self { path, dir }
-    }
-}
-
-impl Drop for TempConfig {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
 
 fn printer_config(base_url: &str, api_key: Option<&str>, timeout_ms: u64) -> PrinterConfig {
     let api_key_line = api_key
@@ -47,7 +18,7 @@ fn printer_config(base_url: &str, api_key: Option<&str>, timeout_ms: u64) -> Pri
     let contents =
         format!("[printer]\nbase_url = \"{base_url}\"\n{api_key_line}timeout_ms = {timeout_ms}\n");
     let temp = TempConfig::new(&contents);
-    let config = ConfigFile::new(temp.path.clone());
+    let config = ConfigFile::new(temp.path());
     config.printer().expect("valid printer config")
 }
 
