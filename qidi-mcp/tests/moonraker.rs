@@ -79,6 +79,7 @@ fn discover_ready_reports_server_info_and_objects() {
             .collect::<Vec<_>>(),
         vec![("GET", "/server/info"), ("GET", "/printer/objects/list"),]
     );
+    server.assert_read_only();
 }
 
 #[test]
@@ -96,6 +97,7 @@ fn discover_non_ready_skips_object_list() {
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].path, "/server/info");
     assert!(requests.iter().all(|request| !request.is_telemetry()));
+    server.assert_read_only();
 }
 
 #[test]
@@ -131,6 +133,7 @@ fn authentication_failure_is_reported_without_leaking_key() {
         .server_info()
         .expect("expected key should be accepted");
     assert_eq!(info.readiness, Readiness::Ready);
+    server.assert_read_only();
 }
 
 #[test]
@@ -152,6 +155,7 @@ fn malformed_json_is_reported_as_invalid_response() {
         .objects()
         .expect_err("missing objects field should fail");
     assert!(matches!(objects_error, Error::InvalidResponse { .. }));
+    server.assert_read_only();
 }
 
 #[test]
@@ -168,6 +172,8 @@ fn redirect_is_rejected_without_contacting_target() {
     assert!(error.to_string().contains("redirect"));
 
     assert_eq!(redirecting.requests().len(), 1);
+    redirecting.assert_read_only();
+    target.assert_read_only();
     assert!(
         target.requests().is_empty(),
         "redirect target must not be contacted"
@@ -193,6 +199,7 @@ fn slow_server_reports_timeout_within_deadline() {
         elapsed < Duration::from_millis(350),
         "deadline was not enforced: {elapsed:?}"
     );
+    server.assert_read_only();
 }
 
 #[test]
@@ -216,6 +223,7 @@ fn discovery_shares_one_deadline_across_requests() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].path, "/server/info");
     assert_eq!(requests[1].path, "/printer/objects/list");
+    server.assert_read_only();
 }
 
 const STANDARD_OBJECTS_JSON: &str =
@@ -261,6 +269,7 @@ fn status_reports_zero_progress_as_a_measurement() {
             ("GET", STANDARD_QUERY_PATH),
         ]
     );
+    server.assert_read_only();
 }
 
 #[test]
@@ -282,6 +291,7 @@ fn status_reports_missing_chamber_sensor_as_unavailable() {
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[2].path, STANDARD_QUERY_PATH);
     assert!(!requests[2].path.contains("chamber"));
+    server.assert_read_only();
 }
 
 #[test]
@@ -299,6 +309,7 @@ fn status_queries_discovered_chamber_sensor() {
         requests[2].path,
         "/printer/objects/query?print_stats&virtual_sdcard&extruder&heater_bed&temperature_sensor%20chamber"
     );
+    server.assert_read_only();
 }
 
 #[test]
@@ -320,6 +331,7 @@ fn status_queries_only_discovered_supported_objects() {
         requests[2].path,
         "/printer/objects/query?print_stats&virtual_sdcard"
     );
+    server.assert_read_only();
 }
 
 #[test]
@@ -335,6 +347,7 @@ fn status_treats_null_and_missing_fields_as_unavailable() {
     assert_eq!(status.nozzle_temperature, None);
     assert_eq!(status.bed_temperature, Some(55.0));
     assert_eq!(status.chamber_temperature, None);
+    server.assert_read_only();
 }
 
 #[test]
@@ -354,4 +367,5 @@ fn status_non_ready_skips_telemetry_queries() {
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].path, "/server/info");
     assert!(requests.iter().all(|request| !request.is_telemetry()));
+    server.assert_read_only();
 }

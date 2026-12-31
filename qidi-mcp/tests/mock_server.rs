@@ -2,7 +2,7 @@ mod support;
 
 use qidi_mcp::model::Readiness;
 use serde_json::Value;
-use support::{KlipperState, MockServer, http_get};
+use support::{KlipperState, MockServer, RecordedRequest, assert_read_only_requests, http_get};
 
 /// Minimal status flow: check readiness first and query telemetry only when ready.
 fn probe_readiness_and_telemetry(base_url: &str) -> (Readiness, u16) {
@@ -52,6 +52,7 @@ fn ready_state_exposes_server_info_and_telemetry() {
         ]
     );
     assert!(requests.iter().all(|request| request.method == "GET"));
+    server.assert_read_only();
 }
 
 #[test]
@@ -68,6 +69,7 @@ fn starting_state_skips_telemetry_queries() {
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].path, "/server/info");
     assert!(requests.iter().all(|request| !request.is_telemetry()));
+    server.assert_read_only();
 }
 
 #[test]
@@ -84,6 +86,7 @@ fn disconnected_state_skips_telemetry_queries() {
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].path, "/server/info");
     assert!(requests.iter().all(|request| !request.is_telemetry()));
+    server.assert_read_only();
 }
 
 #[test]
@@ -92,6 +95,7 @@ fn records_requests_and_clears_log() {
     let (status, _) = http_get(&server.base_url(), "/server/info");
     assert_eq!(status, 200);
     assert_eq!(server.requests().len(), 1);
+    server.assert_read_only();
 
     server.clear_requests();
     assert!(server.requests().is_empty());
@@ -107,4 +111,61 @@ fn non_ready_telemetry_route_is_unavailable() {
 
     let (status, _) = http_get(&server.base_url(), "/unknown");
     assert_eq!(status, 404);
+}
+
+fn recorded(method: &str, path: &str, host: &str) -> RecordedRequest {
+    RecordedRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        headers: vec![("host".to_string(), host.to_string())],
+    }
+}
+
+#[test]
+fn read_only_guard_accepts_allowed_get_route() {
+    let requests = vec![recorded(
+        "GET",
+        "/printer/objects/query?print_stats",
+        "127.0.0.1:7125",
+    )];
+    assert_read_only_requests(&requests, "127.0.0.1:7125");
+}
+
+#[test]
+#[should_panic(expected = "is a write")]
+fn read_only_guard_rejects_write_methods() {
+    let requests = vec![recorded("POST", "/printer/objects/query", "127.0.0.1:7125")];
+    assert_read_only_requests(&requests, "127.0.0.1:7125");
+}
+
+#[test]
+#[should_panic(expected = "upload")]
+fn read_only_guard_rejects_uploads() {
+    let requests = vec![recorded("GET", "/server/files/upload", "127.0.0.1:7125")];
+    assert_read_only_requests(&requests, "127.0.0.1:7125");
+}
+
+#[test]
+#[should_panic(expected = "not an allowed read-only route")]
+fn read_only_guard_rejects_other_routes() {
+    let requests = vec![recorded("GET", "/printer/emergency_stop", "127.0.0.1:7125")];
+    assert_read_only_requests(&requests, "127.0.0.1:7125");
+}
+
+#[test]
+#[should_panic(expected = "another host")]
+fn read_only_guard_rejects_requests_addressed_to_another_host() {
+    let requests = vec![recorded("GET", "/server/info", "192.0.2.10:7125")];
+    assert_read_only_requests(&requests, "127.0.0.1:7125");
+}
+
+#[test]
+#[should_panic(expected = "another host")]
+fn read_only_guard_rejects_absolute_redirect_to_another_host() {
+    let requests = vec![recorded(
+        "GET",
+        "http://192.0.2.10:7125/server/info",
+        "127.0.0.1:7125",
+    )];
+    assert_read_only_requests(&requests, "127.0.0.1:7125");
 }

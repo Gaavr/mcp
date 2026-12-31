@@ -47,6 +47,13 @@ pub struct RecordedRequest {
     pub headers: Vec<(String, String)>,
 }
 
+/// Moonraker routes the read-only status client may call.
+pub const ALLOWED_ROUTES: [&str; 3] = [
+    "/server/info",
+    "/printer/objects/list",
+    "/printer/objects/query",
+];
+
 impl RecordedRequest {
     pub fn is_telemetry(&self) -> bool {
         self.path.starts_with("/printer/objects/")
@@ -58,6 +65,82 @@ impl RecordedRequest {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
+
+    /// Return a description of every read-only policy violation in this request.
+    pub fn read_only_violations(&self, expected_host: &str) -> Vec<String> {
+        let mut violations = Vec::new();
+
+        if self.method != "GET" {
+            violations.push(format!(
+                "{} {} is a write; only GET is allowed",
+                self.method, self.path
+            ));
+        }
+
+        let route = match self.path.split_once("://") {
+            Some((_scheme, rest)) => {
+                let authority = rest.split('/').next().unwrap_or(rest);
+                if !authority.eq_ignore_ascii_case(expected_host) {
+                    violations.push(format!(
+                        "absolute request target {} redirects to another host",
+                        self.path
+                    ));
+                }
+                match rest.find('/') {
+                    Some(index) => &rest[index..],
+                    None => "/",
+                }
+            }
+            None if self.path.starts_with("//") => {
+                let rest = &self.path[2..];
+                let authority = rest.split('/').next().unwrap_or(rest);
+                if !authority.eq_ignore_ascii_case(expected_host) {
+                    violations.push(format!(
+                        "scheme-relative request target {} targets another host",
+                        self.path
+                    ));
+                }
+                match rest.find('/') {
+                    Some(index) => &rest[index..],
+                    None => "/",
+                }
+            }
+            None => self.path.as_str(),
+        };
+        let route = route.split('?').next().unwrap_or(route);
+
+        if route.to_ascii_lowercase().contains("upload") {
+            violations.push(format!("{} is an upload route", route));
+        } else if !ALLOWED_ROUTES.contains(&route) {
+            violations.push(format!("{} is not an allowed read-only route", route));
+        }
+
+        match self.header("host") {
+            Some(host) if host.eq_ignore_ascii_case(expected_host) => {}
+            Some(host) => violations.push(format!(
+                "request host {host} redirected to another host (expected {expected_host})"
+            )),
+            None => violations.push(format!("request has no Host header for {expected_host}")),
+        }
+
+        violations
+    }
+}
+
+/// Assert every recorded request is a GET to an allowed route on `expected_host`.
+///
+/// Writes, uploads, unknown routes and requests addressed to another host fail
+/// the calling test.
+pub fn assert_read_only_requests(requests: &[RecordedRequest], expected_host: &str) {
+    let violations: Vec<String> = requests
+        .iter()
+        .flat_map(|request| request.read_only_violations(expected_host))
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "non-read-only request(s) recorded: {}",
+        violations.join("; ")
+    );
 }
 
 type Log = Arc<Mutex<Vec<RecordedRequest>>>;
@@ -112,6 +195,15 @@ impl MockServer {
 
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.log.lock().expect("lock request log").clone()
+    }
+
+    pub fn host(&self) -> String {
+        self.addr.to_string()
+    }
+
+    /// Assert this server only observed read-only GET requests to it.
+    pub fn assert_read_only(&self) {
+        assert_read_only_requests(&self.requests(), &self.host());
     }
 
     pub fn clear_requests(&self) {
@@ -352,6 +444,15 @@ impl ScriptedServer {
 
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.log.lock().expect("lock request log").clone()
+    }
+
+    pub fn host(&self) -> String {
+        self.addr.to_string()
+    }
+
+    /// Assert this server only observed read-only GET requests to it.
+    pub fn assert_read_only(&self) {
+        assert_read_only_requests(&self.requests(), &self.host());
     }
 }
 
