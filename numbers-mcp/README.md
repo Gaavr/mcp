@@ -87,6 +87,8 @@ npm install
 npm run build
 ```
 
+После `cd numbers-mcp` все последующие команды, включая тесты (`npm test`, `npm run test:unit`, `npm run test:integration`), выполняются из каталога `numbers-mcp`.
+
 Запуск сервера вручную (он ожидает JSON-RPC на stdin и ничего не печатает в stdout, кроме протокола):
 
 ```bash

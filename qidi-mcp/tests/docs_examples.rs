@@ -138,12 +138,27 @@ fn configuration_guidance_does_not_recommend_an_untracked_ignored_name() {
     assert!(!example.contains("Copy to qidic.toml (ignored by git)"));
 
     let clients = fs::read_to_string(repo_path("docs/clients.md")).expect("read clients doc");
-    assert!(clients.contains("Do not place `qidic.toml` at the repository"));
-    assert!(clients.contains("it is not ignored"));
+    assert!(clients.contains("preferably outside the checkout"));
+    assert!(
+        clients.contains(
+            "`qidic.toml` is\n   ignored by git at any path except the synthetic example"
+        )
+    );
+    assert!(clients.contains("`qidi-mcp/examples/qidic.toml`"));
 
     let configuration =
         fs::read_to_string(repo_path("docs/configuration.md")).expect("read configuration doc");
-    assert!(configuration.contains("repository-root `qidic.toml` is not"));
+    assert!(configuration.contains("`qidic.toml` is ignored anywhere in the repository"));
+    assert!(configuration.contains("`qidi-mcp/examples/qidic.toml`"));
+
+    let gitignore = fs::read_to_string(repo_path("../.gitignore")).expect("read .gitignore");
+    assert!(gitignore.lines().any(|line| line == "qidic.toml"));
+    assert!(
+        gitignore
+            .lines()
+            .any(|line| line == "!qidi-mcp/examples/qidic.toml")
+    );
+    assert!(!gitignore.lines().any(|line| line == "/qidic.toml"));
 }
 
 #[test]

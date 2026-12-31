@@ -46,4 +46,5 @@ config.local.*
 *.local.yaml
 *.local.yml
 /config.toml
-/qidic.toml
+qidic.toml
+!qidi-mcp/examples/qidic.toml

@@ -17,4 +17,4 @@ cd numbers-mcp && npm test
 
 ## CI
 
-Workflows лежат в `.github/workflows/` в корне и запускаются с `working-directory: qidi-mcp`.
+Workflows лежат в `.github/workflows/` в корне. Gitleaks проверяет весь репозиторий (monorepo). Workflows QIDI (`qidi-rust.yml`, `qidi-spec.yml`) запускаются с `working-directory: qidi-mcp`.

@@ -39,9 +39,10 @@ npx openspec validate --all --strict
 
 `qidic` reads a local TOML file. `--config PATH` selects it; otherwise
 `QIDIC_CONFIG` is used, then `./qidic.toml` in the current directory.
-Configuration is local and is never sent to MCP clients. Store your file at the
-ignored repository-root `config.toml` or outside the checkout; a repository-root
-`qidic.toml` is not ignored and may hold an API key. See
+Configuration is local and is never sent to MCP clients. Keep a file that may
+hold an API key outside the checkout. `qidic.toml` is ignored by git at any
+path in the repository except the synthetic `qidi-mcp/examples/qidic.toml`,
+and `/config.toml` is ignored at the repository root. See
 [configuration](docs/configuration.md) for every field, validation rule and
 error type, and [the example](examples/qidic.toml).
 
