@@ -3,11 +3,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::config::ConfigFile;
+use crate::mcp::serve_stdio;
 use crate::model::{Error, PresetKind, PresetOrigin, PrinterStatus, ProfileList, Slicer};
-use crate::moonraker::MoonrakerClient;
-use crate::profiles::list_profiles;
-use crate::roots::RootEnvironment;
+use crate::services::Services;
 
 const DEFAULT_CONFIG_PATH: &str = "qidic.toml";
 
@@ -29,6 +27,15 @@ enum Command {
     Status(StatusArgs),
     /// Inspect local slicer profiles without connecting to a printer.
     Profiles(ProfilesArgs),
+    /// Serve the read-only MCP interface over stdio.
+    Serve(ServeArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct ServeArgs {
+    /// Path to the local TOML configuration file.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -87,7 +94,31 @@ pub fn run() -> ExitCode {
         Some(Command::Profiles(args)) => match args.command {
             ProfilesCommand::List(args) => run_profiles_list(args),
         },
+        Some(Command::Serve(args)) => run_serve(args),
         None => ExitCode::SUCCESS,
+    }
+}
+
+fn run_serve(args: ServeArgs) -> ExitCode {
+    let services = Services::local(config_path(args.config));
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("Error [internal]: could not start async runtime");
+            return ExitCode::from(1);
+        }
+    };
+
+    eprintln!("qidic: serving MCP over stdio");
+    match runtime.block_on(serve_stdio(services)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error [internal]: {error}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -105,9 +136,8 @@ fn run_status(args: StatusArgs) -> ExitCode {
 }
 
 fn status_output(args: &StatusArgs) -> Result<String, Error> {
-    let printer = ConfigFile::new(config_path(args.config.clone())).printer()?;
-    let client = MoonrakerClient::new(&printer)?;
-    let status = client.status()?;
+    let services = Services::local(config_path(args.config.clone()));
+    let status = services.printer_status()?;
 
     match output_format(args.format, args.json) {
         OutputFormat::Text => Ok(render_status_text(&status)),
@@ -150,11 +180,7 @@ fn run_profiles_list(args: ProfileListArgs) -> ExitCode {
 }
 
 fn profiles_output(args: &ProfileListArgs) -> Result<ProfileList, Error> {
-    let profiles = ConfigFile::new(config_path(args.config.clone())).profiles()?;
-    let env = RootEnvironment::current().ok_or_else(|| Error::Internal {
-        message: "profile root discovery is unsupported on this platform".to_string(),
-    })?;
-    Ok(list_profiles(&profiles, &env))
+    Services::local(config_path(args.config.clone())).profiles_list()
 }
 
 fn config_path(configured: Option<PathBuf>) -> PathBuf {
