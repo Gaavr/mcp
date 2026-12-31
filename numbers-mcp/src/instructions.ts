@@ -1,0 +1,8 @@
+export const SERVER_INSTRUCTIONS = `Local Apple Numbers controller (macOS AppleScript). Workflow tips:
+- Start with numbers_list_documents or numbers_get_document_structure when you do not already know document_id, sheet and table names. With several documents open, pass document_id (or an exact unique name); omitting it targets the frontmost document.
+- Omitting sheet targets the active sheet; omitting table targets the first table on that sheet. Prefer explicit sheet and table names for edits.
+- Cells use A1 notation. numbers_read_range returns row-major 2D matrices. Plain strings are always stored as literal text; numbers, booleans, null (clear) and {formula:"=..."} are distinct input types. numbers_write_range is much faster than repeated single-cell calls.
+- Numbers evaluates formulas with this Mac's regional formula syntax. If a formula is rejected, the affected cell(s) are restored; check the Mac's argument separator (commonly ';' when the decimal separator is ',').
+- Destructive tools never mutate on the first call. Without confirm_token they either ask the user through MCP elicitation (when supported) or return confirmation_required with a short-lived, single-use token bound to the exact arguments. Show the preview to the user, then repeat the same call with confirm_token only after approval. Never invent a token.
+- File operations are restricted to NUMBERS_MCP_ALLOWED_DIRS. CSV export of a document with one table is a single file; with multiple sheets/tables it is a directory containing one CSV per table. XLSX export may include an "Export Summary" worksheet. Importing CSV/XLSX opens a new unsaved Numbers document.
+- Dates are returned as local ISO-like strings (YYYY-MM-DDTHH:MM:SS); formatted values follow the Mac's locale.`;

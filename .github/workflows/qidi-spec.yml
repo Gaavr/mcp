@@ -1,7 +1,14 @@
 name: OpenSpec
+
 on: [push, pull_request]
+
 permissions:
   contents: read
+
+defaults:
+  run:
+    working-directory: qidi-mcp
+
 jobs:
   validate:
     runs-on: ubuntu-latest

@@ -5,6 +5,10 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+defaults:
+  run:
+    working-directory: qidi-mcp
+
 jobs:
   check:
     strategy:
