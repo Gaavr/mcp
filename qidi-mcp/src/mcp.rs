@@ -33,20 +33,35 @@ fn no_argument_schema() -> Arc<JsonObject> {
     )
 }
 
-fn printer_status_tool() -> Tool {
-    Tool::new(
-        PRINTER_STATUS_TOOL,
-        "Read the configured printer status.",
-        no_argument_schema(),
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolName {
+    PrinterStatus,
+    ProfilesList,
 }
 
-fn profiles_list_tool() -> Tool {
-    Tool::new(
-        PROFILES_LIST_TOOL,
-        "List local QIDI Studio and OrcaSlicer profiles.",
-        no_argument_schema(),
-    )
+impl ToolName {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            PRINTER_STATUS_TOOL => Some(Self::PrinterStatus),
+            PROFILES_LIST_TOOL => Some(Self::ProfilesList),
+            _ => None,
+        }
+    }
+
+    fn tool(self) -> Tool {
+        match self {
+            Self::PrinterStatus => Tool::new(
+                PRINTER_STATUS_TOOL,
+                "Read the configured printer status.",
+                no_argument_schema(),
+            ),
+            Self::ProfilesList => Tool::new(
+                PROFILES_LIST_TOOL,
+                "List local QIDI Studio and OrcaSlicer profiles.",
+                no_argument_schema(),
+            ),
+        }
+    }
 }
 
 fn tool_result_from_payload(payload: Result<serde_json::Value, Error>) -> CallToolResult {
@@ -74,20 +89,22 @@ impl QidiMcpServer {
         &self.services
     }
 
-    fn call(&self, name: &str) -> Result<CallToolResult, ErrorData> {
-        let payload = match name {
-            PRINTER_STATUS_TOOL => self.services.printer_status().and_then(|status| {
+    async fn call(&self, tool: ToolName) -> Result<CallToolResult, ErrorData> {
+        let services = self.services.clone();
+        let payload = tokio::task::spawn_blocking(move || match tool {
+            ToolName::PrinterStatus => services.printer_status().and_then(|status| {
                 serde_json::to_value(status).map_err(|_| Error::Internal {
                     message: "could not serialize printer status".to_string(),
                 })
             }),
-            PROFILES_LIST_TOOL => self.services.profiles_list().and_then(|list| {
+            ToolName::ProfilesList => services.profiles_list().and_then(|list| {
                 serde_json::to_value(list).map_err(|_| Error::Internal {
                     message: "could not serialize profile listing".to_string(),
                 })
             }),
-            _ => return Err(ErrorData::invalid_params("tool not found", None)),
-        };
+        })
+        .await
+        .map_err(|_| ErrorData::internal_error("tool execution failed", None))?;
         Ok(tool_result_from_payload(payload))
     }
 }
@@ -99,11 +116,7 @@ impl ServerHandler for QidiMcpServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        match name {
-            PRINTER_STATUS_TOOL => Some(printer_status_tool()),
-            PROFILES_LIST_TOOL => Some(profiles_list_tool()),
-            _ => None,
-        }
+        ToolName::parse(name).map(ToolName::tool)
     }
 
     async fn list_tools(
@@ -113,8 +126,8 @@ impl ServerHandler for QidiMcpServer {
     ) -> Result<ListToolsResult, ErrorData> {
         reject_cursor(request.as_ref())?;
         Ok(ListToolsResult::with_all_items(vec![
-            printer_status_tool(),
-            profiles_list_tool(),
+            ToolName::PrinterStatus.tool(),
+            ToolName::ProfilesList.tool(),
         ]))
     }
 
@@ -124,9 +137,8 @@ impl ServerHandler for QidiMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.as_ref();
-        if name != PRINTER_STATUS_TOOL && name != PROFILES_LIST_TOOL {
-            return Err(ErrorData::invalid_params("tool not found", None));
-        }
+        let tool = ToolName::parse(name)
+            .ok_or_else(|| ErrorData::invalid_params("tool not found", None))?;
         if let Some(arguments) = request.arguments.as_ref()
             && !arguments.is_empty()
         {
@@ -135,7 +147,7 @@ impl ServerHandler for QidiMcpServer {
             ))])
             .into());
         }
-        Ok(self.call(name)?.into())
+        Ok(self.call(tool).await?.into())
     }
 }
 

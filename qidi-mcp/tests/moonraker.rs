@@ -176,14 +176,14 @@ fn slow_server_reports_timeout_within_deadline() {
 #[test]
 fn discovery_shares_one_deadline_across_requests() {
     let server = ScriptedServer::start(|request| {
-        let body = match request.path.as_str() {
-            "/server/info" => SERVER_INFO_JSON.to_string(),
-            "/printer/objects/list" => OBJECT_LIST_JSON.to_string(),
-            _ => r#"{"error":{"code":404}}"#.to_string(),
+        let (body, delay_ms) = match request.path.as_str() {
+            "/server/info" => (SERVER_INFO_JSON, 1_200),
+            "/printer/objects/list" => (OBJECT_LIST_JSON, 1_400),
+            _ => (r#"{"error":{"code":404}}"#, 0),
         };
-        ScriptedResponse::json("200 OK", body).with_delay(Duration::from_millis(250))
+        ScriptedResponse::json("200 OK", body).with_delay(Duration::from_millis(delay_ms))
     });
-    let client = client(&server.base_url(), None, 400);
+    let client = client(&server.base_url(), None, 2_000);
 
     let error = client
         .discover()
