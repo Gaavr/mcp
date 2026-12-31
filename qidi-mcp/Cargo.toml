@@ -1,0 +1,19 @@
+[package]
+name = "qidi-mcp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Read-only QIDI printer status and local profile inspection"
+
+[[bin]]
+name = "qidic"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+url = "2"
+
+[dev-dependencies]
+serde_json = "1"
