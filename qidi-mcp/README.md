@@ -1,6 +1,5 @@
 # qidi-mcp
 
-[Русский](README.ru.md)
 An independent project for QIDI printers, unaffiliated with QIDI Tech.
 
 **Planning stage.** The planned Rust executable `qidic` will provide a CLI
@@ -14,3 +13,7 @@ inspection should work independently. QIDI Box support requires verification.
 
 With Node.js 24 and npm, run `npm ci`, then `npx openspec validate --all --strict`.
 See [the CLI specification](openspec/specs/cli/spec.md).
+
+Use English for documentation, specifications, issues, code comments and commit messages.
+
+See the [implementation research](docs/research.md) for proposed milestones and open questions.
