@@ -322,7 +322,17 @@ impl ScriptedServer {
                     break;
                 }
                 match stream {
-                    Ok(stream) => handle_scripted_connection(stream, &thread_log, &*thread_handler),
+                    Ok(stream) => {
+                        let connection_log = Arc::clone(&thread_log);
+                        let connection_handler = Arc::clone(&thread_handler);
+                        thread::spawn(move || {
+                            handle_scripted_connection(
+                                stream,
+                                &connection_log,
+                                &*connection_handler,
+                            );
+                        });
+                    }
                     Err(_) => break,
                 }
             }

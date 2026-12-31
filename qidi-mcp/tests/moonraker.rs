@@ -217,3 +217,141 @@ fn discovery_shares_one_deadline_across_requests() {
     assert_eq!(requests[0].path, "/server/info");
     assert_eq!(requests[1].path, "/printer/objects/list");
 }
+
+const STANDARD_OBJECTS_JSON: &str =
+    r#"{"result":{"objects":["print_stats","virtual_sdcard","extruder","heater_bed"]}}"#;
+const STANDARD_QUERY_PATH: &str =
+    "/printer/objects/query?print_stats&virtual_sdcard&extruder&heater_bed";
+
+fn scripted_status_server(objects_json: &'static str, query_json: &'static str) -> ScriptedServer {
+    ScriptedServer::start(move |request| match request.path.as_str() {
+        "/server/info" => ScriptedResponse::json("200 OK", SERVER_INFO_JSON),
+        "/printer/objects/list" => ScriptedResponse::json("200 OK", objects_json),
+        path if path.starts_with("/printer/objects/query?") => {
+            ScriptedResponse::json("200 OK", query_json)
+        }
+        _ => ScriptedResponse::json("404 Not Found", r#"{"error":{"code":404}}"#),
+    })
+}
+
+#[test]
+fn status_reports_zero_progress_as_a_measurement() {
+    let server = scripted_status_server(
+        STANDARD_OBJECTS_JSON,
+        r#"{"result":{"status":{"print_stats":{"state":"printing"},"virtual_sdcard":{"progress":0.0},"extruder":{"temperature":210.0},"heater_bed":{"temperature":60.0}}}}"#,
+    );
+    let client = client(&server.base_url(), None, 2_000);
+
+    let status = client.status().expect("query status");
+    assert_eq!(status.readiness, Readiness::Ready);
+    assert_eq!(status.progress, Some(0.0));
+    assert_eq!(status.nozzle_temperature, Some(210.0));
+    assert_eq!(status.bed_temperature, Some(60.0));
+    assert_eq!(status.chamber_temperature, None);
+
+    let requests = server.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| (request.method.as_str(), request.path.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("GET", "/server/info"),
+            ("GET", "/printer/objects/list"),
+            ("GET", STANDARD_QUERY_PATH),
+        ]
+    );
+}
+
+#[test]
+fn status_reports_missing_chamber_sensor_as_unavailable() {
+    let server = scripted_status_server(
+        STANDARD_OBJECTS_JSON,
+        r#"{"result":{"status":{"print_stats":{"state":"printing"},"virtual_sdcard":{"progress":0.5},"extruder":{"temperature":215.0},"heater_bed":{"temperature":65.0}}}}"#,
+    );
+    let client = client(&server.base_url(), None, 2_000);
+
+    let status = client
+        .status()
+        .expect("query status without chamber sensor");
+    assert_eq!(status.readiness, Readiness::Ready);
+    assert_eq!(status.progress, Some(0.5));
+    assert_eq!(status.chamber_temperature, None);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].path, STANDARD_QUERY_PATH);
+    assert!(!requests[2].path.contains("chamber"));
+}
+
+#[test]
+fn status_queries_discovered_chamber_sensor() {
+    let objects_json = r#"{"result":{"objects":["print_stats","virtual_sdcard","extruder","heater_bed","temperature_sensor chamber"]}}"#;
+    let query_json = r#"{"result":{"status":{"print_stats":{"state":"printing"},"virtual_sdcard":{"progress":0.75},"extruder":{"temperature":220.0},"heater_bed":{"temperature":70.0},"temperature_sensor chamber":{"temperature":38.5}}}}"#;
+    let server = scripted_status_server(objects_json, query_json);
+    let client = client(&server.base_url(), None, 2_000);
+
+    let status = client.status().expect("query status with chamber sensor");
+    assert_eq!(status.chamber_temperature, Some(38.5));
+
+    let requests = server.requests();
+    assert_eq!(
+        requests[2].path,
+        "/printer/objects/query?print_stats&virtual_sdcard&extruder&heater_bed&temperature_sensor%20chamber"
+    );
+}
+
+#[test]
+fn status_queries_only_discovered_supported_objects() {
+    let objects_json = r#"{"result":{"objects":["print_stats","virtual_sdcard","vendor_sensor"]}}"#;
+    let query_json = r#"{"result":{"status":{"print_stats":{"state":"printing"},"virtual_sdcard":{"progress":0.25}}}}"#;
+    let server = scripted_status_server(objects_json, query_json);
+    let client = client(&server.base_url(), None, 2_000);
+
+    let status = client.status().expect("query partial status");
+    assert_eq!(status.readiness, Readiness::Ready);
+    assert_eq!(status.progress, Some(0.25));
+    assert_eq!(status.nozzle_temperature, None);
+    assert_eq!(status.bed_temperature, None);
+    assert_eq!(status.chamber_temperature, None);
+
+    let requests = server.requests();
+    assert_eq!(
+        requests[2].path,
+        "/printer/objects/query?print_stats&virtual_sdcard"
+    );
+}
+
+#[test]
+fn status_treats_null_and_missing_fields_as_unavailable() {
+    let server = scripted_status_server(
+        STANDARD_OBJECTS_JSON,
+        r#"{"result":{"status":{"print_stats":{"state":"printing"},"virtual_sdcard":{},"extruder":{"temperature":null},"heater_bed":{"temperature":55.0}}}}"#,
+    );
+    let client = client(&server.base_url(), None, 2_000);
+
+    let status = client.status().expect("query partial fields");
+    assert_eq!(status.progress, None);
+    assert_eq!(status.nozzle_temperature, None);
+    assert_eq!(status.bed_temperature, Some(55.0));
+    assert_eq!(status.chamber_temperature, None);
+}
+
+#[test]
+fn status_non_ready_skips_telemetry_queries() {
+    let server = MockServer::start(KlipperState::Starting);
+    let client = client(&server.base_url(), None, 2_000);
+
+    let status = client.status().expect("read starting status");
+    assert_eq!(status.readiness, Readiness::Starting);
+    assert_eq!(status.progress, None);
+    assert_eq!(status.nozzle_temperature, None);
+    assert_eq!(status.bed_temperature, None);
+    assert_eq!(status.chamber_temperature, None);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/server/info");
+    assert!(requests.iter().all(|request| !request.is_telemetry()));
+}
