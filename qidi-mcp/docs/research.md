@@ -41,9 +41,11 @@ from fixtures.
 ## 3. Read profiles offline
 
 Build separate adapters for QIDI Studio and OrcaSlicer. Accept explicit
-profile roots for tests and nonstandard installations. Track slicer version,
-preset type, bundled or user origin and source file internally. Avoid exposing
-absolute paths to MCP clients.
+profile roots for tests and nonstandard installations. Verified macOS and
+Linux root locations by slicer version are recorded in
+[profile roots](profile-roots.md). Track slicer version, preset type, bundled
+or user origin and source file internally. Avoid exposing absolute paths to
+MCP clients.
 
 The [OrcaSlicer index](https://github.com/OrcaSlicer/OrcaSlicer/blob/main/resources/profiles/Qidi.json)
 lists Q2 and Q2C separately. Do not infer Q2C from the Combo bundle name.

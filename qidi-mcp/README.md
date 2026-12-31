@@ -16,4 +16,5 @@ See [the CLI specification](openspec/specs/cli/spec.md).
 
 Use English for documentation, specifications, issues, code comments and commit messages.
 
-See the [implementation research](docs/research.md) for proposed milestones and open questions.
+See the [implementation research](docs/research.md) for proposed milestones and open questions,
+and [profile roots](docs/profile-roots.md) for verified slicer locations and explicit root configuration.

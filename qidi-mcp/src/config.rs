@@ -47,7 +47,10 @@ impl fmt::Debug for PrinterConfig {
     }
 }
 
-/// Explicit local profile roots. Empty lists mean no roots were configured.
+/// Explicit local profile roots.
+///
+/// For each slicer, a non-empty list replaces the platform default roots.
+/// Empty lists allow default root discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProfileConfig {
     qidi_studio_roots: Vec<PathBuf>,

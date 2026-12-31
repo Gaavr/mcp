@@ -15,7 +15,7 @@
 
 ## 3. Offline profiles (parallel with section 2)
 
-- [ ] 3.1 Document verified macOS and Linux roots by slicer version. Support explicit roots and test absent installations.
+- [x] 3.1 Document verified macOS and Linux roots by slicer version. Support explicit roots and test absent installations.
 - [ ] 3.2 Implement the OrcaSlicer index with synthetic bundled and user fixtures. Keep Q2 and Q2C distinct.
 - [ ] 3.3 Implement the QIDI Studio index with independent fixtures for machine, process and filament presets.
 - [ ] 3.4 Resolve shared bases and child overrides. Test hidden bases, cycles, ambiguous names, missing parents and malformed JSON.
