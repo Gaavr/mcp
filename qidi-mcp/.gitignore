@@ -1,0 +1,9 @@
+/target/
+/node_modules/
+.env*
+*.key
+*.pem
+*.log
+.DS_Store
+/config.toml
+/local/
