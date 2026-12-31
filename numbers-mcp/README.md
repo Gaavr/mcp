@@ -79,8 +79,10 @@ MCP-клиент (Claude Desktop / Cursor / OpenCode / Claude Code / ...)
 
 ## Установка и сборка
 
+Команды выполняются из корня репозитория (каталога, содержащего `numbers-mcp`):
+
 ```bash
-cd /Users/gaavr/Projects/ai/mcp/numbers-mcp
+cd numbers-mcp
 npm install
 npm run build
 ```
