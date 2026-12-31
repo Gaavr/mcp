@@ -3,7 +3,7 @@
 - [x] 1.1 Create the qidi-mcp Cargo package and qidic binary with publishing disabled. Commit Cargo.lock and test help and version output.
 - [x] 1.2 Define typed status, preset summary and error models. Test JSON round trips for zero, missing and unavailable values.
 - [x] 1.3 Load printer and profile configuration independently. Test that invalid settings for one service leave the other usable.
-- [ ] 1.4 Run formatting, Clippy and locked tests on macOS and Linux alongside OpenSpec validation.
+- [x] 1.4 Run formatting, Clippy and locked tests on macOS and Linux alongside OpenSpec validation.
 
 ## 2. Printer status (after 1.2 and 1.3)
 
