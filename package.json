@@ -1,0 +1,7 @@
+{
+  "devDependencies": {
+    "@fission-ai/openspec": "2.5.0"
+  },
+  "name": "qidi-mcp",
+  "private": true
+}
