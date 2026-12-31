@@ -1,13 +1,64 @@
 //! MCP server over stdio backed by injected read-only services.
 
 use std::fmt;
+use std::sync::Arc;
 
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::service::{QuitReason, ServerInitializeError};
-use rmcp::{ServerHandler, ServiceExt};
+use rmcp::handler::server::common::reject_cursor;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
+    Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+    ServerConfig, Tool,
+};
+use rmcp::service::{QuitReason, RequestContext, ServerInitializeError};
+use rmcp::{RoleServer, ServerHandler, ServiceExt};
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::model::Error;
 use crate::services::Services;
+
+const PRINTER_STATUS_TOOL: &str = "printer_status";
+const PROFILES_LIST_TOOL: &str = "profiles_list";
+
+fn no_argument_schema() -> Arc<JsonObject> {
+    Arc::new(
+        json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        })
+        .as_object()
+        .expect("no-argument schema is a JSON object")
+        .clone(),
+    )
+}
+
+fn printer_status_tool() -> Tool {
+    Tool::new(
+        PRINTER_STATUS_TOOL,
+        "Read the configured printer status.",
+        no_argument_schema(),
+    )
+}
+
+fn profiles_list_tool() -> Tool {
+    Tool::new(
+        PROFILES_LIST_TOOL,
+        "List local QIDI Studio and OrcaSlicer profiles.",
+        no_argument_schema(),
+    )
+}
+
+fn tool_result_from_payload(payload: Result<serde_json::Value, Error>) -> CallToolResult {
+    match payload {
+        Ok(value) => CallToolResult::structured(value),
+        Err(error) => {
+            let value = serde_json::to_value(error)
+                .unwrap_or_else(|_| json!({"kind": "internal", "message": "serialization failed"}));
+            CallToolResult::structured_error(value)
+        }
+    }
+}
 
 /// MCP handler that holds injected services for its tools.
 pub struct QidiMcpServer {
@@ -22,12 +73,69 @@ impl QidiMcpServer {
     pub fn services(&self) -> &Services {
         &self.services
     }
+
+    fn call(&self, name: &str) -> Result<CallToolResult, ErrorData> {
+        let payload = match name {
+            PRINTER_STATUS_TOOL => self.services.printer_status().and_then(|status| {
+                serde_json::to_value(status).map_err(|_| Error::Internal {
+                    message: "could not serialize printer status".to_string(),
+                })
+            }),
+            PROFILES_LIST_TOOL => self.services.profiles_list().and_then(|list| {
+                serde_json::to_value(list).map_err(|_| Error::Internal {
+                    message: "could not serialize profile listing".to_string(),
+                })
+            }),
+            _ => return Err(ErrorData::invalid_params("tool not found", None)),
+        };
+        Ok(tool_result_from_payload(payload))
+    }
 }
 
 impl ServerHandler for QidiMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::default())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("qidic", env!("CARGO_PKG_VERSION")))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        match name {
+            PRINTER_STATUS_TOOL => Some(printer_status_tool()),
+            PROFILES_LIST_TOOL => Some(profiles_list_tool()),
+            _ => None,
+        }
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        reject_cursor(request.as_ref())?;
+        Ok(ListToolsResult::with_all_items(vec![
+            printer_status_tool(),
+            profiles_list_tool(),
+        ]))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.as_ref();
+        if name != PRINTER_STATUS_TOOL && name != PROFILES_LIST_TOOL {
+            return Err(ErrorData::invalid_params("tool not found", None));
+        }
+        if let Some(arguments) = request.arguments.as_ref()
+            && !arguments.is_empty()
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "tool '{name}' does not accept arguments"
+            ))])
+            .into());
+        }
+        Ok(self.call(name)?.into())
     }
 }
 

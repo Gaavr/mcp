@@ -24,7 +24,7 @@
 ## 4. MCP and integration
 
 - [x] 4.1 After 1.2, start the Rust MCP SDK over stdio with injected test services. Test initialization, EOF and protocol-only stdout.
-- [ ] 4.2 Register printer_status and profiles_list. Assert exact tool discovery and reject caller-supplied URLs, paths and commands.
+- [x] 4.2 Register printer_status and profiles_list. Assert exact tool discovery and reject caller-supplied URLs, paths and commands.
 - [ ] 4.3 After 2.5 and 3.5, compare decoded CLI JSON and MCP results using the same fixed clock and fixtures.
 - [ ] 4.4 Inject sentinel keys, URL credentials and absolute paths. Assert no leaks across errors, stderr and tool responses.
 - [ ] 4.5 Document local builds, configuration, Codex and OpenCode setup. Smoke-test examples from a clean checkout.

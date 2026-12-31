@@ -1,9 +1,14 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use qidi_mcp::mcp::serve_with;
-use qidi_mcp::model::{Error, PrinterStatus, ProfileList, Readiness};
+use qidi_mcp::mcp::{ServeError, serve_with};
+use qidi_mcp::model::{
+    Error, PresetKind, PresetOrigin, PresetSummary, PrinterStatus, ProfileDiagnostic, ProfileList,
+    Readiness, Slicer,
+};
 use qidi_mcp::services::{PrinterStatusService, ProfileListService, Services};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -60,7 +65,97 @@ fn assert_initialize_response(response: &Value) {
     assert_eq!(result["protocolVersion"], "2025-11-25");
     assert_eq!(result["serverInfo"]["name"], "qidic");
     assert_eq!(result["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
-    assert!(result["capabilities"].is_object());
+    assert_eq!(result["capabilities"], json!({"tools": {}}));
+}
+
+type ClientWriter = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+type ClientReader = tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>;
+
+async fn start_injected_server(
+    services: Services,
+) -> (
+    ClientWriter,
+    ClientReader,
+    tokio::task::JoinHandle<Result<(), ServeError>>,
+) {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_reader, server_writer) = tokio::io::split(server);
+    let task = tokio::spawn(serve_with(services, server_reader, server_writer));
+
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut reader = tokio::io::BufReader::new(client_read);
+
+    let initialize = format!("{}\n", initialize_request());
+    client_write
+        .write_all(initialize.as_bytes())
+        .await
+        .expect("write initialize");
+    client_write.flush().await.expect("flush initialize");
+
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .expect("read initialize response");
+    let response: Value = serde_json::from_str(line.trim_end()).expect("initialize response JSON");
+    assert_initialize_response(&response);
+
+    let initialized = format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    );
+    client_write
+        .write_all(initialized.as_bytes())
+        .await
+        .expect("write initialized notification");
+    client_write
+        .flush()
+        .await
+        .expect("flush initialized notification");
+
+    (client_write, reader, task)
+}
+
+async fn send_request(
+    writer: &mut ClientWriter,
+    reader: &mut ClientReader,
+    request: Value,
+) -> Value {
+    let line = format!("{}\n", request);
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .expect("write request");
+    writer.flush().await.expect("flush request");
+
+    loop {
+        let mut response_line = String::new();
+        let read =
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut response_line))
+                .await
+                .expect("response timeout")
+                .expect("read response");
+        assert!(read > 0, "server closed before responding");
+        let value: Value = serde_json::from_str(response_line.trim_end())
+            .unwrap_or_else(|error| panic!("non-protocol stdout line {response_line:?}: {error}"));
+        if value.get("id").is_some() {
+            return value;
+        }
+    }
+}
+
+async fn stop_server(
+    writer: ClientWriter,
+    reader: ClientReader,
+    task: tokio::task::JoinHandle<Result<(), ServeError>>,
+) {
+    drop(writer);
+    drop(reader);
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("server task timeout")
+        .expect("server task join");
+    assert!(result.is_ok(), "serve_with failed: {:?}", result.err());
 }
 
 #[test]
@@ -259,4 +354,292 @@ async fn serve_with_uses_injected_test_services() {
         .expect("server task timeout")
         .expect("server task join");
     assert!(result.is_ok(), "serve_with failed: {:?}", result.err());
+}
+
+struct SamplePrinterStatus;
+
+impl PrinterStatusService for SamplePrinterStatus {
+    fn status(&self) -> Result<PrinterStatus, Error> {
+        Ok(PrinterStatus {
+            readiness: Readiness::Ready,
+            progress: Some(0.0),
+            nozzle_temperature: Some(210.0),
+            bed_temperature: Some(60.0),
+            chamber_temperature: None,
+        })
+    }
+}
+
+struct SampleProfileList;
+
+impl ProfileListService for SampleProfileList {
+    fn list(&self) -> Result<ProfileList, Error> {
+        Ok(ProfileList {
+            presets: vec![
+                PresetSummary {
+                    slicer: Slicer::QidiStudio,
+                    kind: PresetKind::Machine,
+                    origin: PresetOrigin::User,
+                    id: "machine/Q2.json".to_string(),
+                    name: "Q2".to_string(),
+                },
+                PresetSummary {
+                    slicer: Slicer::OrcaSlicer,
+                    kind: PresetKind::Process,
+                    origin: PresetOrigin::Bundled,
+                    id: "process/0.20.json".to_string(),
+                    name: "0.20mm".to_string(),
+                },
+            ],
+            diagnostics: vec![ProfileDiagnostic {
+                slicer: Slicer::OrcaSlicer,
+                origin: PresetOrigin::User,
+                kind: None,
+                id: "broken.json".to_string(),
+                message: "invalid JSON".to_string(),
+            }],
+        })
+    }
+}
+
+fn assert_structured_tool_result(response: &Value, expected: &Value) {
+    assert!(
+        response.get("error").is_none(),
+        "unexpected error: {response}"
+    );
+    let result = response["result"].as_object().expect("tool result object");
+    assert_eq!(result["isError"], false);
+    assert_eq!(&result["structuredContent"], expected);
+    let content = result["content"].as_array().expect("tool content array");
+    assert_eq!(content.len(), 1);
+    let text = content[0]["text"].as_str().expect("tool text content");
+    let decoded: Value = serde_json::from_str(text).expect("tool text JSON");
+    assert_eq!(&decoded, expected);
+}
+
+#[tokio::test]
+async fn tools_list_exposes_exact_read_only_tools() {
+    let services = Services::new(SamplePrinterStatus, SampleProfileList);
+    let (mut writer, mut reader, task) = start_injected_server(services).await;
+
+    let response = send_request(
+        &mut writer,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    )
+    .await;
+
+    assert_eq!(response["id"], 2);
+    assert_eq!(
+        response["result"],
+        json!({
+            "tools": [
+                {
+                    "name": "printer_status",
+                    "description": "Read the configured printer status.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }
+                },
+                {
+                    "name": "profiles_list",
+                    "description": "List local QIDI Studio and OrcaSlicer profiles.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }
+                }
+            ]
+        })
+    );
+
+    stop_server(writer, reader, task).await;
+}
+
+#[tokio::test]
+async fn tools_return_injected_service_data() {
+    let services = Services::new(SamplePrinterStatus, SampleProfileList);
+    let (mut writer, mut reader, task) = start_injected_server(services).await;
+
+    let status_response = send_request(
+        &mut writer,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "printer_status"}
+        }),
+    )
+    .await;
+    assert_structured_tool_result(
+        &status_response,
+        &json!({
+            "readiness": "ready",
+            "progress": 0.0,
+            "nozzle_temperature": 210.0,
+            "bed_temperature": 60.0,
+            "chamber_temperature": null
+        }),
+    );
+
+    let profiles_response = send_request(
+        &mut writer,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "profiles_list", "arguments": {}}
+        }),
+    )
+    .await;
+    assert_structured_tool_result(
+        &profiles_response,
+        &json!({
+            "presets": [
+                {
+                    "slicer": "qidi_studio",
+                    "kind": "machine",
+                    "origin": "user",
+                    "id": "machine/Q2.json",
+                    "name": "Q2"
+                },
+                {
+                    "slicer": "orca_slicer",
+                    "kind": "process",
+                    "origin": "bundled",
+                    "id": "process/0.20.json",
+                    "name": "0.20mm"
+                }
+            ],
+            "diagnostics": [
+                {
+                    "slicer": "orca_slicer",
+                    "origin": "user",
+                    "kind": null,
+                    "id": "broken.json",
+                    "message": "invalid JSON"
+                }
+            ]
+        }),
+    );
+
+    stop_server(writer, reader, task).await;
+}
+
+struct CountingPrinterStatus {
+    calls: Arc<AtomicUsize>,
+}
+
+impl PrinterStatusService for CountingPrinterStatus {
+    fn status(&self) -> Result<PrinterStatus, Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(PrinterStatus {
+            readiness: Readiness::Ready,
+            progress: None,
+            nozzle_temperature: None,
+            bed_temperature: None,
+            chamber_temperature: None,
+        })
+    }
+}
+
+struct CountingProfileList {
+    calls: Arc<AtomicUsize>,
+}
+
+impl ProfileListService for CountingProfileList {
+    fn list(&self) -> Result<ProfileList, Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ProfileList {
+            presets: Vec::new(),
+            diagnostics: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn tools_reject_caller_supplied_urls_paths_and_commands() {
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    let profile_calls = Arc::new(AtomicUsize::new(0));
+    let services = Services::new(
+        CountingPrinterStatus {
+            calls: Arc::clone(&status_calls),
+        },
+        CountingProfileList {
+            calls: Arc::clone(&profile_calls),
+        },
+    );
+    let (mut writer, mut reader, task) = start_injected_server(services).await;
+
+    let cases = [
+        ("printer_status", "url", "http://192.0.2.1:7125"),
+        ("printer_status", "path", "/tmp/private-profiles"),
+        ("printer_status", "command", "systemctl restart moonraker"),
+        ("profiles_list", "url", "file:///etc/passwd"),
+        ("profiles_list", "path", "/Users/example/profiles"),
+        ("profiles_list", "command", "python3 -c print(1)"),
+    ];
+    for (index, (tool, key, value)) in cases.into_iter().enumerate() {
+        let id = 2 + index as u64;
+        let response = send_request(
+            &mut writer,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": {key: value}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(response["id"], id);
+        assert!(
+            response.get("error").is_none(),
+            "unexpected error: {response}"
+        );
+        let result = &response["result"];
+        assert_eq!(
+            result["isError"], true,
+            "arguments were accepted: {response}"
+        );
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("tool error text");
+        assert!(
+            text.contains("does not accept arguments"),
+            "unexpected error: {text}"
+        );
+        assert!(!text.contains(value), "argument value echoed: {text}");
+        assert_eq!(status_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(profile_calls.load(Ordering::SeqCst), 0);
+    }
+
+    let unknown = send_request(
+        &mut writer,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {"name": "exec", "arguments": {"command": "id"}}
+        }),
+    )
+    .await;
+    assert_eq!(unknown["error"]["code"], -32602);
+    assert_eq!(unknown["error"]["message"], "tool not found");
+
+    stop_server(writer, reader, task).await;
 }
