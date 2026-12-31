@@ -79,10 +79,21 @@ fn write_bundled_machine_fixture(root: &Path) {
                 {"name": "Q2", "sub_path": "machine/Qidi Q2.json"}
             ],
             "machine_list": [
+                {"name": "fdm_machine_common", "sub_path": "machine/fdm_machine_common.json"},
                 {"name": "fdm_q_common", "sub_path": "machine/fdm_q_common.json"},
                 {"name": "Q2 0.4 nozzle", "sub_path": "machine/Qidi Q2 0.4 nozzle.json"},
                 {"name": "Q2C 0.4 nozzle", "sub_path": "machine/Qidi Q2C 0.4 nozzle.json"}
             ]
+        }),
+    );
+    write_preset(
+        root,
+        "Q Series/machine/fdm_machine_common.json",
+        json!({
+            "type": "machine",
+            "name": "fdm_machine_common",
+            "from": "system",
+            "instantiation": "false"
         }),
     );
     write_preset(
@@ -591,11 +602,10 @@ fn invalid_sources_are_isolated_and_diagnostics_hide_absolute_paths() {
         entry.id == "filament/No Name" && entry.message == "preset is missing a name"
     }));
 
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|entry| entry.id.contains("/tmp") || entry.message.contains("/tmp"))
-    );
+    let temp_root = dir.path().to_string_lossy();
+    assert!(diagnostics.iter().all(|entry| {
+        !entry.id.contains(temp_root.as_ref()) && !entry.message.contains(temp_root.as_ref())
+    }));
     let debug = format!("{:?}", index);
     assert!(!debug.contains(dir.path().to_string_lossy().as_ref()));
 }
@@ -626,4 +636,226 @@ fn ignores_orca_slicer_roots() {
     }]);
     assert!(index.entries().is_empty());
     assert!(index.diagnostics().is_empty());
+}
+
+#[test]
+fn inheritance_resolves_shared_hidden_bases_and_isolates_broken_chains() {
+    let dir = TempDir::new();
+    let bundled = dir.path().join("qidi-bundled");
+    let user = dir.path().join("qidi-user");
+
+    write_json(
+        &bundled.join("Q Series.json"),
+        &json!({
+            "name": "Q Series",
+            "machine_list": [
+                {"name": "Shared Base", "sub_path": "machine/Shared Base.json"},
+                {"name": "Child One", "sub_path": "machine/Child One.json"},
+                {"name": "Child Two", "sub_path": "machine/Child Two.json"}
+            ]
+        }),
+    );
+    write_preset(
+        &bundled,
+        "Q Series/machine/Shared Base.json",
+        json!({
+            "type": "machine",
+            "name": "Shared Base",
+            "instantiation": "false",
+            "printer_model": "Q2"
+        }),
+    );
+    write_preset(
+        &bundled,
+        "Q Series/machine/Child One.json",
+        json!({
+            "type": "machine",
+            "name": "Child One",
+            "inherits": "Shared Base",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &bundled,
+        "Q Series/machine/Child Two.json",
+        json!({
+            "type": "machine",
+            "name": "Child Two",
+            "inherits": "Shared Base",
+            "instantiation": "true"
+        }),
+    );
+
+    write_preset(
+        &user,
+        "machine/Cycle A.json",
+        json!({
+            "type": "machine",
+            "name": "Cycle A",
+            "inherits": "Cycle B",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "machine/Cycle B.json",
+        json!({
+            "type": "machine",
+            "name": "Cycle B",
+            "inherits": "Cycle A",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "machine/Missing Parent Child.json",
+        json!({
+            "type": "machine",
+            "name": "Missing Parent Child",
+            "inherits": "No Such Parent",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "machine/one/Ambiguous Parent.json",
+        json!({
+            "type": "machine",
+            "name": "Ambiguous Parent",
+            "instantiation": "false"
+        }),
+    );
+    write_preset(
+        &user,
+        "machine/two/Ambiguous Parent.json",
+        json!({
+            "type": "machine",
+            "name": "Ambiguous Parent",
+            "instantiation": "false"
+        }),
+    );
+    write_preset(
+        &user,
+        "machine/Ambiguous Child.json",
+        json!({
+            "type": "machine",
+            "name": "Ambiguous Child",
+            "inherits": "Ambiguous Parent",
+            "instantiation": "true"
+        }),
+    );
+    write(&user.join("machine/Broken.json"), "{not json");
+    write_preset(
+        &user,
+        "machine/Valid User.json",
+        json!({
+            "type": "machine",
+            "name": "Valid User",
+            "inherits": "Child One",
+            "instantiation": "true"
+        }),
+    );
+
+    let index = QidiIndex::build(&[
+        qidi_root(PresetOrigin::Bundled, bundled),
+        qidi_root(PresetOrigin::User, user),
+    ]);
+
+    let summaries = index.summaries();
+    let summary_names: Vec<&str> = summaries
+        .iter()
+        .map(|summary| summary.name.as_str())
+        .collect();
+    assert_eq!(summary_names, vec!["Child One", "Child Two", "Valid User"]);
+
+    let diagnostics = index.diagnostics();
+    let has_diagnostic = |id: &str, contains: &str| {
+        diagnostics
+            .iter()
+            .any(|entry| entry.id == id && entry.message.contains(contains))
+    };
+    assert!(has_diagnostic(
+        "machine/Cycle A",
+        "cyclic inheritance chain"
+    ));
+    assert!(has_diagnostic(
+        "machine/Cycle B",
+        "cyclic inheritance chain"
+    ));
+    assert!(has_diagnostic(
+        "machine/Missing Parent Child",
+        "missing parent: No Such Parent"
+    ));
+    assert!(has_diagnostic(
+        "machine/Ambiguous Child",
+        "ambiguous parent: Ambiguous Parent"
+    ));
+    assert!(has_diagnostic(
+        "machine/Broken",
+        "preset file is not valid JSON"
+    ));
+    let temp_root = dir.path().to_string_lossy();
+    assert!(diagnostics.iter().all(|entry| {
+        !entry.id.contains(temp_root.as_ref()) && !entry.message.contains(temp_root.as_ref())
+    }));
+}
+
+#[test]
+fn unsafe_parent_references_are_rejected_without_leaking_values() {
+    let dir = TempDir::new();
+    let user = dir.path().join("qidi-user");
+
+    write_preset(
+        &user,
+        "machine/Path Child.json",
+        json!({
+            "type": "machine",
+            "name": "Path Child",
+            "inherits": "/Users/alice/private/base",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "machine/Url Child.json",
+        json!({
+            "type": "machine",
+            "name": "Url Child",
+            "inherits": "https://alice:secret-token@example.invalid/base",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "machine/Valid User.json",
+        json!({
+            "type": "machine",
+            "name": "Valid User",
+            "instantiation": "true"
+        }),
+    );
+
+    let index = QidiIndex::build(&[qidi_root(PresetOrigin::User, user)]);
+    assert_eq!(
+        index
+            .summaries()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Valid User"]
+    );
+    let diagnostics = index.diagnostics();
+    assert!(diagnostics.iter().any(|entry| {
+        entry.id == "machine/Path Child" && entry.message.contains("safe display name")
+    }));
+    assert!(diagnostics.iter().any(|entry| {
+        entry.id == "machine/Url Child" && entry.message.contains("safe display name")
+    }));
+    assert!(diagnostics.iter().all(|entry| {
+        !entry.id.contains("alice")
+            && !entry.message.contains("alice")
+            && !entry.message.contains("secret-token")
+            && !entry.message.contains("/Users")
+            && !entry.message.contains("https://")
+    }));
 }

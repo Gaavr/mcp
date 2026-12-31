@@ -81,16 +81,20 @@ fn write_bundled_fixture(root: &Path) {
                 {"name": "Qidi Q2C", "sub_path": "machine/Qidi Q2C.json"}
             ],
             "machine_list": [
+                {"name": "fdm_machine_common", "sub_path": "machine/fdm_machine_common.json"},
                 {"name": "fdm_qidi_common", "sub_path": "machine/fdm_qidi_common.json"},
                 {"name": "Qidi Q2 0.4 nozzle", "sub_path": "machine/Qidi Q2 0.4 nozzle.json"},
                 {"name": "Qidi Q2C 0.4 nozzle", "sub_path": "machine/Qidi Q2C 0.4 nozzle.json"}
             ],
             "process_list": [
+                {"name": "fdm_process_common", "sub_path": "process/fdm_process_common.json"},
                 {"name": "fdm_process_qidi_common", "sub_path": "process/fdm_process_qidi_common.json"},
                 {"name": "0.20mm Standard @Qidi Q2", "sub_path": "process/0.20mm Standard @Qidi Q2.json"},
                 {"name": "0.20mm Standard @Qidi Q2C", "sub_path": "process/0.20mm Standard @Qidi Q2C.json"}
             ],
             "filament_list": [
+                {"name": "Generic PLA", "sub_path": "filament/Generic PLA.json"},
+                {"name": "Generic PETG", "sub_path": "filament/Generic PETG.json"},
                 {"name": "Generic PLA @Qidi", "sub_path": "filament/Generic PLA @Qidi.json"},
                 {"name": "Generic PETG @Qidi", "sub_path": "filament/Generic PETG @Qidi.json"}
             ],
@@ -104,6 +108,16 @@ fn write_bundled_fixture(root: &Path) {
         &json!({
             "filament": ["GFSA03"],
             "process": ["GP008"]
+        }),
+    );
+    write_preset(
+        root,
+        "Qidi/machine/fdm_machine_common.json",
+        json!({
+            "type": "machine",
+            "name": "fdm_machine_common",
+            "from": "system",
+            "instantiation": "false"
         }),
     );
     write_preset(
@@ -145,6 +159,16 @@ fn write_bundled_fixture(root: &Path) {
     );
     write_preset(
         root,
+        "Qidi/process/fdm_process_common.json",
+        json!({
+            "type": "process",
+            "name": "fdm_process_common",
+            "from": "system",
+            "instantiation": "false"
+        }),
+    );
+    write_preset(
+        root,
         "Qidi/process/fdm_process_qidi_common.json",
         json!({
             "type": "process",
@@ -174,6 +198,26 @@ fn write_bundled_fixture(root: &Path) {
             "inherits": "fdm_process_qidi_common",
             "from": "system",
             "instantiation": "true"
+        }),
+    );
+    write_preset(
+        root,
+        "Qidi/filament/Generic PLA.json",
+        json!({
+            "type": "filament",
+            "name": "Generic PLA",
+            "from": "system",
+            "instantiation": "false"
+        }),
+    );
+    write_preset(
+        root,
+        "Qidi/filament/Generic PETG.json",
+        json!({
+            "type": "filament",
+            "name": "Generic PETG",
+            "from": "system",
+            "instantiation": "false"
         }),
     );
     write_preset(
@@ -553,11 +597,22 @@ fn combo_bundle_name_does_not_synthesize_q2c() {
                 {"name": "Qidi Q2", "sub_path": "machine/Qidi Q2.json"}
             ],
             "machine_list": [
+                {"name": "fdm_qidi_common", "sub_path": "machine/fdm_qidi_common.json"},
                 {"name": "Qidi Q2 0.4 nozzle", "sub_path": "machine/Qidi Q2 0.4 nozzle.json"}
             ],
             "process_list": [
+                {"name": "fdm_process_qidi_common", "sub_path": "process/fdm_process_qidi_common.json"},
                 {"name": "0.20mm Standard @Qidi Q2 Combo", "sub_path": "process/0.20mm Standard @Qidi Q2 Combo.json"}
             ]
+        }),
+    );
+    write_preset(
+        &root,
+        "Qidi/machine/fdm_qidi_common.json",
+        json!({
+            "type": "machine",
+            "name": "fdm_qidi_common",
+            "instantiation": "false"
         }),
     );
     write_preset(
@@ -573,6 +628,15 @@ fn combo_bundle_name_does_not_synthesize_q2c() {
     );
     write_preset(
         &root,
+        "Qidi/process/fdm_process_qidi_common.json",
+        json!({
+            "type": "process",
+            "name": "fdm_process_qidi_common",
+            "instantiation": "false"
+        }),
+    );
+    write_preset(
+        &root,
         "Qidi/process/0.20mm Standard @Qidi Q2 Combo.json",
         json!({
             "type": "process",
@@ -583,8 +647,19 @@ fn combo_bundle_name_does_not_synthesize_q2c() {
     );
 
     let index = OrcaIndex::build(&[orca_root(PresetOrigin::Bundled, root)]);
-    assert!(index.diagnostics().is_empty());
-    assert_eq!(index.entries().len(), 2);
+    assert!(
+        index.diagnostics().is_empty(),
+        "unexpected diagnostics: {:?}",
+        index.diagnostics()
+    );
+    assert_eq!(
+        index
+            .entries()
+            .iter()
+            .filter(|entry| entry.selectable)
+            .count(),
+        2
+    );
     assert!(
         index
             .entries()
@@ -706,11 +781,10 @@ fn invalid_sources_are_isolated_and_diagnostics_hide_absolute_paths() {
         entry.id == "filament/No Name" && entry.message == "preset is missing a name"
     }));
 
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|entry| entry.id.contains("/tmp") || entry.message.contains("/tmp"))
-    );
+    let temp_root = dir.path().to_string_lossy();
+    assert!(diagnostics.iter().all(|entry| {
+        !entry.id.contains(temp_root.as_ref()) && !entry.message.contains(temp_root.as_ref())
+    }));
     let debug = format!("{:?}", index);
     assert!(!debug.contains(dir.path().to_string_lossy().as_ref()));
 }
@@ -741,4 +815,354 @@ fn ignores_qidi_studio_roots() {
     }]);
     assert!(index.entries().is_empty());
     assert!(index.diagnostics().is_empty());
+}
+
+#[test]
+fn inheritance_resolves_shared_hidden_bases_and_isolates_broken_chains() {
+    let dir = TempDir::new();
+    let user = dir.path().join("orca-user");
+
+    write_preset(
+        &user,
+        "process/Shared Base.json",
+        json!({
+            "type": "process",
+            "name": "Shared Base",
+            "instantiation": "false",
+            "layer_height": "0.2"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Child One.json",
+        json!({
+            "type": "process",
+            "name": "Child One",
+            "inherits": "Shared Base",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Child Two.json",
+        json!({
+            "type": "process",
+            "name": "Child Two",
+            "inherits": "Shared Base",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Cycle A.json",
+        json!({
+            "type": "process",
+            "name": "Cycle A",
+            "inherits": "Cycle B",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Cycle B.json",
+        json!({
+            "type": "process",
+            "name": "Cycle B",
+            "inherits": "Cycle A",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/A Child Of Cycle.json",
+        json!({
+            "type": "process",
+            "name": "A Child Of Cycle",
+            "inherits": "Cycle A",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Cycle Child.json",
+        json!({
+            "type": "process",
+            "name": "Cycle Child",
+            "inherits": "Cycle A",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Self Cycle.json",
+        json!({
+            "type": "process",
+            "name": "Self Cycle",
+            "inherits": "Self Cycle",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Missing Parent Child.json",
+        json!({
+            "type": "process",
+            "name": "Missing Parent Child",
+            "inherits": "No Such Parent",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/one/Ambiguous Parent.json",
+        json!({
+            "type": "process",
+            "name": "Ambiguous Parent",
+            "instantiation": "false"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/two/Ambiguous Parent.json",
+        json!({
+            "type": "process",
+            "name": "Ambiguous Parent",
+            "instantiation": "false"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Ambiguous Child.json",
+        json!({
+            "type": "process",
+            "name": "Ambiguous Child",
+            "inherits": "Ambiguous Parent",
+            "instantiation": "true"
+        }),
+    );
+    write(&user.join("process/Broken Parent.json"), "{not json");
+    write_preset(
+        &user,
+        "process/Broken Child.json",
+        json!({
+            "type": "process",
+            "name": "Broken Child",
+            "inherits": "Broken Parent",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Valid Profile.json",
+        json!({
+            "type": "process",
+            "name": "Valid Profile",
+            "instantiation": "true"
+        }),
+    );
+
+    let index = OrcaIndex::build(&[orca_root(PresetOrigin::User, user.clone())]);
+
+    let summaries = index.summaries();
+    let summary_names: Vec<&str> = summaries
+        .iter()
+        .map(|summary| summary.name.as_str())
+        .collect();
+    assert_eq!(
+        summary_names,
+        vec!["Child One", "Child Two", "Valid Profile"]
+    );
+
+    let base = index
+        .entries()
+        .iter()
+        .find(|entry| entry.summary.id == "process/Shared Base")
+        .expect("hidden base entry");
+    assert!(!base.selectable);
+    assert!(base.resolved);
+    assert!(
+        index
+            .entries()
+            .iter()
+            .find(|entry| entry.summary.id == "process/Cycle A")
+            .is_some_and(|entry| !entry.resolved)
+    );
+
+    let diagnostics = index.diagnostics();
+    let has_diagnostic = |id: &str, contains: &str| {
+        diagnostics
+            .iter()
+            .any(|entry| entry.id == id && entry.message.contains(contains))
+    };
+    assert!(has_diagnostic(
+        "process/Cycle A",
+        "cyclic inheritance chain"
+    ));
+    assert!(has_diagnostic(
+        "process/Cycle B",
+        "cyclic inheritance chain"
+    ));
+    assert!(has_diagnostic(
+        "process/A Child Of Cycle",
+        "invalid parent: Cycle A"
+    ));
+    assert!(has_diagnostic(
+        "process/Cycle Child",
+        "invalid parent: Cycle A"
+    ));
+    assert!(has_diagnostic(
+        "process/Self Cycle",
+        "cyclic inheritance chain"
+    ));
+    assert!(has_diagnostic(
+        "process/Missing Parent Child",
+        "missing parent: No Such Parent"
+    ));
+    assert!(has_diagnostic(
+        "process/Ambiguous Child",
+        "ambiguous parent: Ambiguous Parent"
+    ));
+    assert!(has_diagnostic(
+        "process/Broken Parent",
+        "preset file is not valid JSON"
+    ));
+    assert!(has_diagnostic(
+        "process/Broken Child",
+        "missing parent: Broken Parent"
+    ));
+    let temp_root = dir.path().to_string_lossy();
+    assert!(diagnostics.iter().all(|entry| {
+        !entry.id.contains(temp_root.as_ref()) && !entry.message.contains(temp_root.as_ref())
+    }));
+}
+
+#[test]
+fn same_name_override_makes_parent_reference_ambiguous_for_other_children() {
+    let dir = TempDir::new();
+    let bundled = dir.path().join("orca-bundled");
+    let user = dir.path().join("orca-user");
+
+    write_json(
+        &bundled.join("Qidi.json"),
+        &json!({
+            "name": "Qidi",
+            "process_list": [
+                {"name": "Shared Name", "sub_path": "process/Shared Name.json"}
+            ]
+        }),
+    );
+    write_preset(
+        &bundled,
+        "Qidi/process/Shared Name.json",
+        json!({
+            "type": "process",
+            "name": "Shared Name",
+            "instantiation": "true",
+            "layer_height": "0.2"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Shared Name.json",
+        json!({
+            "type": "process",
+            "name": "Shared Name",
+            "inherits": "Shared Name",
+            "instantiation": "true",
+            "layer_height": "0.3"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Third Preset.json",
+        json!({
+            "type": "process",
+            "name": "Third Preset",
+            "inherits": "Shared Name",
+            "instantiation": "true"
+        }),
+    );
+
+    let index = OrcaIndex::build(&[
+        orca_root(PresetOrigin::Bundled, bundled),
+        orca_root(PresetOrigin::User, user),
+    ]);
+
+    let summaries = index.summaries();
+    let summary_names: Vec<&str> = summaries
+        .iter()
+        .map(|summary| summary.name.as_str())
+        .collect();
+    assert_eq!(summary_names, vec!["Shared Name", "Shared Name"]);
+
+    let diagnostics = index.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].origin, PresetOrigin::User);
+    assert_eq!(diagnostics[0].kind, Some(PresetKind::Process));
+    assert_eq!(diagnostics[0].id, "process/Third Preset");
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("ambiguous parent: Shared Name")
+    );
+}
+
+#[test]
+fn unsafe_parent_references_are_rejected_without_leaking_values() {
+    let dir = TempDir::new();
+    let user = dir.path().join("orca-user");
+
+    write_preset(
+        &user,
+        "process/Path Child.json",
+        json!({
+            "type": "process",
+            "name": "Path Child",
+            "inherits": "/Users/alice/private/base",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Url Child.json",
+        json!({
+            "type": "process",
+            "name": "Url Child",
+            "inherits": "https://alice:secret-token@example.invalid/base",
+            "instantiation": "true"
+        }),
+    );
+    write_preset(
+        &user,
+        "process/Valid Profile.json",
+        json!({
+            "type": "process",
+            "name": "Valid Profile",
+            "instantiation": "true"
+        }),
+    );
+
+    let index = OrcaIndex::build(&[orca_root(PresetOrigin::User, user)]);
+    assert_eq!(
+        index
+            .summaries()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Valid Profile"]
+    );
+    let diagnostics = index.diagnostics();
+    assert!(diagnostics.iter().any(|entry| {
+        entry.id == "process/Path Child" && entry.message.contains("safe display name")
+    }));
+    assert!(diagnostics.iter().any(|entry| {
+        entry.id == "process/Url Child" && entry.message.contains("safe display name")
+    }));
+    assert!(diagnostics.iter().all(|entry| {
+        !entry.id.contains("alice")
+            && !entry.message.contains("alice")
+            && !entry.message.contains("secret-token")
+            && !entry.message.contains("/Users")
+            && !entry.message.contains("https://")
+    }));
 }

@@ -12,7 +12,7 @@ use crate::index::PresetIndex;
 use crate::model::{PresetSummary, Slicer};
 use crate::roots::ProfileRoot;
 
-/// One indexed OrcaSlicer preset before inheritance is resolved.
+/// One indexed OrcaSlicer preset with its resolved inheritance status.
 pub type OrcaPreset = crate::index::IndexEntry;
 
 /// An indexing problem isolated to one source or preset entry.

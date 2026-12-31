@@ -18,7 +18,7 @@
 - [x] 3.1 Document verified macOS and Linux roots by slicer version. Support explicit roots and test absent installations.
 - [x] 3.2 Implement the OrcaSlicer index with synthetic bundled and user fixtures. Keep Q2 and Q2C distinct.
 - [x] 3.3 Implement the QIDI Studio index with independent fixtures for machine, process and filament presets.
-- [ ] 3.4 Resolve shared bases and child overrides. Test hidden bases, cycles, ambiguous names, missing parents and malformed JSON.
+- [x] 3.4 Resolve shared bases and child overrides. Test hidden bases, cycles, ambiguous names, missing parents and malformed JSON.
 - [ ] 3.5 Wire qidic profiles list to text and JSON. Verify stable ordering, duplicate names across slicers, zero network calls and unchanged fixture contents.
 
 ## 4. MCP and integration

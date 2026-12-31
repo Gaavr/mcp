@@ -13,7 +13,7 @@ use crate::index::PresetIndex;
 use crate::model::{PresetSummary, Slicer};
 use crate::roots::ProfileRoot;
 
-/// One indexed QIDI Studio preset before inheritance is resolved.
+/// One indexed QIDI Studio preset with its resolved inheritance status.
 pub type QidiPreset = crate::index::IndexEntry;
 
 /// An indexing problem isolated to one source or preset entry.

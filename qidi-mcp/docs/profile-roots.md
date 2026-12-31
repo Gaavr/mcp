@@ -70,6 +70,26 @@ orca_slicer_roots = ["/opt/orca/resources/profiles"]
   roots are classified by this layout so synthetic bundled and user fixtures
   work without installed slicers.
 
+## Parent resolution across roots
+
+Parent references resolve by display name within the same slicer and preset
+kind across all roots for that slicer. The verified upstream sources have not
+established bundled-versus-user precedence, so neither root takes priority and
+the index does not guess one.
+
+This has a visible consequence when a user preset reuses a bundled preset name:
+
+- A user override that inherits from its own display name resolves to the
+  other preset with that name (for example the bundled preset), because an
+  entry never matches itself.
+- Any other preset that inherits from that same name sees both the bundled and
+  user candidates. The reference is reported as an ambiguous parent diagnostic
+  and the dependent preset is omitted from listings until precedence is
+  verified and documented.
+
+This is a documented limitation of name-based resolution, not a silent
+preference for either root.
+
 ## Evidence
 
 - QIDI Studio `v2.07.02.73`:

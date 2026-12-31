@@ -5,10 +5,12 @@
 //! `machine`, `process` and `filament` directories directly under the root.
 //!
 //! Indexed entries are keyed by slicer, kind, origin and a relative identity.
-//! Invalid or missing sources are reported per entry as diagnostics that never
-//! include absolute paths.
+//! Inheritance chains are validated within a slicer using a visiting set and a
+//! cache, including shared bases and child overrides. Invalid or missing
+//! sources and broken inheritance chains are reported per entry as diagnostics
+//! that never include absolute paths or raw configuration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -30,12 +32,14 @@ const VENDOR_LISTS: [(&str, PresetKind); 3] = [
     ("filament_list", PresetKind::Filament),
 ];
 
-/// One indexed slicer preset before inheritance is resolved.
+/// One indexed slicer preset with its resolved inheritance status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexEntry {
     pub summary: PresetSummary,
     pub inherits: Option<String>,
     pub selectable: bool,
+    /// Whether the complete inheritance chain resolved without errors.
+    pub resolved: bool,
 }
 
 /// An indexing problem isolated to one source or preset entry.
@@ -91,7 +95,7 @@ impl PresetIndex {
     pub(crate) fn summaries(&self) -> Vec<PresetSummary> {
         self.entries
             .iter()
-            .filter(|entry| entry.selectable)
+            .filter(|entry| entry.selectable && entry.resolved)
             .map(|entry| entry.summary.clone())
             .collect()
     }
@@ -130,6 +134,7 @@ impl Builder {
             },
             inherits: parsed.inherits,
             selectable: parsed.selectable,
+            resolved: false,
         });
     }
 
@@ -149,18 +154,27 @@ impl Builder {
     }
 
     fn finish(mut self) -> PresetIndex {
-        self.entries.sort_by(|left, right| {
+        resolve_entries(&mut self.entries, &mut self.diagnostics);
+
+        let mut order: Vec<usize> = (0..self.entries.len()).collect();
+        order.sort_by(|&left, &right| {
+            let left_entry = &self.entries[left];
+            let right_entry = &self.entries[right];
             (
-                kind_rank(left.summary.kind),
-                origin_rank(left.summary.origin),
-                &left.summary.id,
+                kind_rank(left_entry.summary.kind),
+                origin_rank(left_entry.summary.origin),
+                &left_entry.summary.id,
             )
                 .cmp(&(
-                    kind_rank(right.summary.kind),
-                    origin_rank(right.summary.origin),
-                    &right.summary.id,
+                    kind_rank(right_entry.summary.kind),
+                    origin_rank(right_entry.summary.origin),
+                    &right_entry.summary.id,
                 ))
         });
+        let entries = order
+            .iter()
+            .map(|&index| self.entries[index].clone())
+            .collect();
         self.diagnostics.sort_by(|left, right| {
             (
                 origin_rank(left.origin),
@@ -176,18 +190,205 @@ impl Builder {
                 ))
         });
         PresetIndex {
-            entries: self.entries,
+            entries,
             diagnostics: self.diagnostics,
         }
     }
 }
 
+#[derive(Debug, Clone)]
+enum ResolveFailure {
+    /// A cyclic chain. `stack_position` marks where the cycle starts in the
+    /// resolver stack for a failure found during the current traversal; cached
+    /// cycles use `None` so ancestors outside that traversal stay invalid
+    /// parents.
+    Cycle {
+        stack_position: Option<usize>,
+    },
+    Missing {
+        parent: String,
+    },
+    Ambiguous {
+        parent: String,
+    },
+    InvalidParent {
+        parent: String,
+    },
+}
+
+impl ResolveFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::Cycle { .. } => "preset has a cyclic inheritance chain".to_string(),
+            Self::Missing { parent } => {
+                format!(
+                    "preset inherits from missing parent: {}",
+                    safe_parent_label(parent)
+                )
+            }
+            Self::Ambiguous { parent } => {
+                format!(
+                    "preset inherits from ambiguous parent: {}",
+                    safe_parent_label(parent)
+                )
+            }
+            Self::InvalidParent { parent } => {
+                format!(
+                    "preset inherits from invalid parent: {}",
+                    safe_parent_label(parent)
+                )
+            }
+        }
+    }
+
+    fn into_cached(self) -> Self {
+        match self {
+            Self::Cycle { .. } => Self::Cycle {
+                stack_position: None,
+            },
+            other => other,
+        }
+    }
+}
+
+fn resolve_entries(entries: &mut [IndexEntry], diagnostics: &mut Vec<IndexDiagnostic>) {
+    let results = {
+        let mut resolver = Resolver::new(entries, diagnostics);
+        resolver.resolve_all()
+    };
+    for (entry, result) in entries.iter_mut().zip(results) {
+        entry.resolved = result.is_ok();
+    }
+}
+
+enum ResolutionState {
+    Pending,
+    Visiting,
+    Done(Result<(), ResolveFailure>),
+}
+
+struct Resolver<'a> {
+    entries: &'a [IndexEntry],
+    by_name: HashMap<(PresetKind, String), Vec<usize>>,
+    states: Vec<ResolutionState>,
+    stack: Vec<usize>,
+    diagnostics: &'a mut Vec<IndexDiagnostic>,
+}
+
+impl<'a> Resolver<'a> {
+    fn new(entries: &'a [IndexEntry], diagnostics: &'a mut Vec<IndexDiagnostic>) -> Self {
+        let mut by_name: HashMap<(PresetKind, String), Vec<usize>> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            by_name
+                .entry((entry.summary.kind, entry.summary.name.clone()))
+                .or_default()
+                .push(index);
+        }
+        let states = entries.iter().map(|_| ResolutionState::Pending).collect();
+        Self {
+            entries,
+            by_name,
+            states,
+            stack: Vec::new(),
+            diagnostics,
+        }
+    }
+
+    fn resolve_all(&mut self) -> Vec<Result<(), ResolveFailure>> {
+        (0..self.entries.len())
+            .map(|index| self.resolve_entry(index))
+            .collect()
+    }
+
+    fn resolve_entry(&mut self, index: usize) -> Result<(), ResolveFailure> {
+        if let ResolutionState::Done(result) = &self.states[index] {
+            return result.clone().map_err(ResolveFailure::into_cached);
+        }
+        if matches!(self.states[index], ResolutionState::Visiting) {
+            // A back edge closes the cycle formed by the current stack suffix.
+            let stack_position = self.stack.iter().position(|&node| node == index);
+            return Err(ResolveFailure::Cycle { stack_position });
+        }
+
+        self.states[index] = ResolutionState::Visiting;
+        self.stack.push(index);
+
+        let entry = &self.entries[index];
+        let kind = entry.summary.kind;
+        let own_name = entry.summary.name.clone();
+        let inherits = entry.inherits.clone();
+
+        let result = match inherits {
+            None => Ok(()),
+            Some(parent_name) => {
+                let candidates: Vec<usize> = self
+                    .by_name
+                    .get(&(kind, parent_name.clone()))
+                    .map(|indices| {
+                        indices
+                            .iter()
+                            .copied()
+                            .filter(|&candidate| candidate != index)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if candidates.is_empty() {
+                    if parent_name == own_name {
+                        Err(ResolveFailure::Cycle {
+                            stack_position: self.stack.len().checked_sub(1),
+                        })
+                    } else {
+                        Err(ResolveFailure::Missing {
+                            parent: parent_name,
+                        })
+                    }
+                } else if candidates.len() > 1 {
+                    Err(ResolveFailure::Ambiguous {
+                        parent: parent_name,
+                    })
+                } else {
+                    let parent_index = candidates[0];
+                    match self.resolve_entry(parent_index) {
+                        Ok(()) => Ok(()),
+                        Err(ResolveFailure::Cycle {
+                            stack_position: Some(cycle_start),
+                        }) if self.stack.len().saturating_sub(1) >= cycle_start => {
+                            Err(ResolveFailure::Cycle {
+                                stack_position: Some(cycle_start),
+                            })
+                        }
+                        Err(_) => Err(ResolveFailure::InvalidParent {
+                            parent: parent_name,
+                        }),
+                    }
+                }
+            }
+        };
+
+        self.stack.pop();
+        if let Err(failure) = &result {
+            let summary = self.entries[index].summary.clone();
+            self.diagnostics.push(IndexDiagnostic {
+                origin: summary.origin,
+                kind: Some(summary.kind),
+                id: summary.id,
+                message: failure.message(),
+            });
+        }
+        self.states[index] = ResolutionState::Done(result.clone());
+        result
+    }
+}
+
+#[derive(Debug)]
 struct ParsedPreset {
     name: String,
     inherits: Option<String>,
     selectable: bool,
 }
 
+#[derive(Debug)]
 enum PresetFileError {
     Missing,
     Invalid(&'static str),
@@ -472,7 +673,15 @@ fn load_preset(
             return Err(PresetFileError::Invalid("could not read preset file"));
         }
     };
-    let value: Value = serde_json::from_str(&contents)
+    parse_preset(&contents, expected_kind, fallback_name)
+}
+
+fn parse_preset(
+    contents: &str,
+    expected_kind: PresetKind,
+    fallback_name: Option<&str>,
+) -> Result<ParsedPreset, PresetFileError> {
+    let value: Value = serde_json::from_str(contents)
         .map_err(|_| PresetFileError::Invalid("preset file is not valid JSON"))?;
     let object = value.as_object().ok_or(PresetFileError::Invalid(
         "preset file must contain a JSON object",
@@ -503,7 +712,12 @@ fn load_preset(
     let inherits = match object.get("inherits") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) if name.trim().is_empty() => None,
-        Some(Value::String(name)) => Some(name.clone()),
+        Some(Value::String(name)) if is_simple_name(name) => Some(name.clone()),
+        Some(Value::String(_)) => {
+            return Err(PresetFileError::Invalid(
+                "preset inherits must be a safe display name",
+            ));
+        }
         Some(_) => return Err(PresetFileError::Invalid("preset inherits must be a string")),
     };
 
@@ -558,7 +772,20 @@ fn origin_rank(origin: PresetOrigin) -> u8 {
 }
 
 fn is_simple_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+
+fn safe_parent_label(parent: &str) -> &str {
+    if is_simple_name(parent) {
+        parent
+    } else {
+        "invalid reference"
+    }
 }
 
 fn safe_relative_path(value: &str) -> Option<PathBuf> {
@@ -591,4 +818,94 @@ fn id_from_relative(relative: &Path) -> String {
         .strip_suffix(".json")
         .map(str::to_string)
         .unwrap_or(joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entry(origin: PresetOrigin, id: &str, name: &str, inherits: Option<&str>) -> IndexEntry {
+        IndexEntry {
+            summary: PresetSummary {
+                slicer: Slicer::OrcaSlicer,
+                kind: PresetKind::Process,
+                origin,
+                id: id.to_string(),
+                name: name.to_string(),
+            },
+            inherits: inherits.map(str::to_string),
+            selectable: true,
+            resolved: false,
+        }
+    }
+
+    #[test]
+    fn shared_base_resolution_resolves_multiple_children() {
+        let mut entries = vec![
+            entry(PresetOrigin::Bundled, "base", "Base", None),
+            entry(PresetOrigin::Bundled, "first", "First", Some("Base")),
+            entry(PresetOrigin::User, "second", "Second", Some("Base")),
+        ];
+        let mut diagnostics = Vec::new();
+
+        resolve_entries(&mut entries, &mut diagnostics);
+
+        assert!(diagnostics.is_empty());
+        assert!(entries.iter().all(|entry| entry.resolved));
+    }
+
+    #[test]
+    fn parse_rejects_unsafe_parent_references_without_echoing_them() {
+        for unsafe_parent in [
+            "/Users/alice/secret/base",
+            "https://user:secret@example.invalid/base",
+            "..\\Users\\alice\\secret",
+            "../secret/base",
+        ] {
+            let error = parse_preset(
+                &json!({
+                    "type": "process",
+                    "name": "Child",
+                    "inherits": unsafe_parent
+                })
+                .to_string(),
+                PresetKind::Process,
+                None,
+            )
+            .expect_err("unsafe parent reference must be rejected");
+            let PresetFileError::Invalid(message) = error else {
+                panic!("expected invalid preset error");
+            };
+            assert_eq!(message, "preset inherits must be a safe display name");
+            assert!(!message.contains("alice"));
+            assert!(!message.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn failure_messages_never_echo_unsafe_parent_references() {
+        let failure = ResolveFailure::Missing {
+            parent: "/Users/alice/secret/base".to_string(),
+        };
+        let message = failure.message();
+        assert!(!message.contains("/Users/alice/secret/base"));
+        assert!(message.contains("invalid reference"));
+    }
+
+    #[test]
+    fn parse_accepts_safe_parent_reference() {
+        let parsed = parse_preset(
+            &json!({
+                "type": "process",
+                "name": "Child",
+                "inherits": "Shared Base @Q2"
+            })
+            .to_string(),
+            PresetKind::Process,
+            None,
+        )
+        .expect("safe parent reference");
+        assert_eq!(parsed.inherits.as_deref(), Some("Shared Base @Q2"));
+    }
 }
