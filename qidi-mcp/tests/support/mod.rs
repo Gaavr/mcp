@@ -1,0 +1,233 @@
+//! Shared test support: a recording mock Moonraker server.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use qidi_mcp::model::Readiness;
+
+/// Klipper states exposed by the mock server fixtures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KlipperState {
+    Ready,
+    Starting,
+    Disconnected,
+}
+
+impl KlipperState {
+    /// Value of `klippy_state` in Moonraker's `/server/info` response.
+    pub fn klippy_state(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Starting => "startup",
+            Self::Disconnected => "disconnected",
+        }
+    }
+
+    /// Expected readiness for this state.
+    pub fn readiness(self) -> Readiness {
+        match self {
+            Self::Ready => Readiness::Ready,
+            Self::Starting => Readiness::Starting,
+            Self::Disconnected => Readiness::Disconnected,
+        }
+    }
+}
+
+/// One HTTP request observed by the mock server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedRequest {
+    pub method: String,
+    pub path: String,
+}
+
+impl RecordedRequest {
+    pub fn is_telemetry(&self) -> bool {
+        self.path.starts_with("/printer/objects/")
+    }
+}
+
+type Log = Arc<Mutex<Vec<RecordedRequest>>>;
+
+/// Local HTTP mock of a Moonraker server that records every request.
+pub struct MockServer {
+    addr: SocketAddr,
+    state: KlipperState,
+    log: Log,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockServer {
+    pub fn start(state: KlipperState) -> Self {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind mock server to an ephemeral port");
+        let addr = listener.local_addr().expect("mock server address");
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let thread_log = Arc::clone(&log);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if thread_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                match stream {
+                    Ok(stream) => handle_connection(stream, state, &thread_log),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            state,
+            log,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn state(&self) -> KlipperState {
+        self.state
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.log.lock().expect("lock request log").clone()
+    }
+
+    pub fn clear_requests(&self) {
+        self.log.lock().expect("lock request log").clear();
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // Wake the blocking accept call so the thread can observe shutdown.
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, state: KlipperState, log: &Log) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 512];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+
+    let request = String::from_utf8_lossy(&buffer);
+    let Some(line) = request.lines().next() else {
+        return;
+    };
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+
+    log.lock().expect("lock request log").push(RecordedRequest {
+        method: method.clone(),
+        path: path.clone(),
+    });
+
+    let route = path.split('?').next().unwrap_or_default();
+    let (status, body) = response_for(method.as_str(), route, state);
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn response_for(method: &str, route: &str, state: KlipperState) -> (&'static str, String) {
+    if method != "GET" {
+        return (
+            "405 Method Not Allowed",
+            r#"{"error":{"code":405,"message":"only GET is supported"}}"#.to_string(),
+        );
+    }
+
+    match route {
+        "/server/info" => ("200 OK", server_info(state)),
+        "/printer/objects/list" if state == KlipperState::Ready => (
+            "200 OK",
+            r#"{"result":{"objects":["print_stats","virtual_sdcard","extruder","heater_bed"]}}"#
+                .to_string(),
+        ),
+        "/printer/objects/query" if state == KlipperState::Ready => (
+            "200 OK",
+            r#"{"result":{"status":{"print_stats":{"state":"standby"},"virtual_sdcard":{"progress":0.0,"is_active":false},"extruder":{"temperature":210.0,"target":0.0},"heater_bed":{"temperature":60.0,"target":0.0}}}}"#
+                .to_string(),
+        ),
+        "/printer/objects/list" | "/printer/objects/query" => (
+            "503 Service Unavailable",
+            r#"{"error":{"code":503,"message":"Klipper is not ready"}}"#.to_string(),
+        ),
+        _ => (
+            "404 Not Found",
+            r#"{"error":{"code":404,"message":"unknown route"}}"#.to_string(),
+        ),
+    }
+}
+
+fn server_info(state: KlipperState) -> String {
+    format!(
+        r#"{{"result":{{"klippy_connected":{},"klippy_state":"{}","warnings":[],"failed_components":[]}}}}"#,
+        state == KlipperState::Ready,
+        state.klippy_state()
+    )
+}
+
+/// Minimal HTTP GET client for exercising the local mock server.
+pub fn http_get(base_url: &str, path: &str) -> (u16, String) {
+    let addr = base_url
+        .strip_prefix("http://")
+        .expect("mock server base URL uses http");
+    let mut stream = TcpStream::connect(addr).expect("connect to mock server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .expect("send request to mock server");
+
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read mock server response");
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("parse HTTP status code");
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    (status, body)
+}

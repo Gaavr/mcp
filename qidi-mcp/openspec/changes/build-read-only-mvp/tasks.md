@@ -7,7 +7,7 @@
 
 ## 2. Printer status (after 1.2 and 1.3)
 
-- [ ] 2.1 Build a recording mock server for ready, starting and disconnected Klipper states. Verify startup skips telemetry queries.
+- [x] 2.1 Build a recording mock server for ready, starting and disconnected Klipper states. Verify startup skips telemetry queries.
 - [ ] 2.2 Implement server info and object discovery with deadlines. Test authentication failure, malformed JSON, redirects and timeouts.
 - [ ] 2.3 Query supported print, progress and temperature fields. Test missing sensors and zero progress separately.
 - [ ] 2.4 Assert every recorded request uses GET and an allowed route. Fail tests on writes, uploads or redirects to another host.
