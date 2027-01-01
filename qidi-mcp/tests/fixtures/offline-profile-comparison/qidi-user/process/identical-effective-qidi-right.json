@@ -1,0 +1,14 @@
+{
+  "type": "process",
+  "name": "Identical Effective QIDI Right",
+  "from": "SENTINEL_FROM_IDENTICAL_QIDI_RIGHT",
+  "setting_id": "SENTINEL_SETTING_IDENTICAL_QIDI_RIGHT",
+  "filament_id": "SENTINEL_FILAMENT_IDENTICAL_QIDI_RIGHT",
+  "instantiation": "true",
+  "inherits": "Identical Effective QIDI Base B",
+  "speed": 150,
+  "retraction": {
+    "length": 0.8
+  },
+  "overridden": "child-override"
+}

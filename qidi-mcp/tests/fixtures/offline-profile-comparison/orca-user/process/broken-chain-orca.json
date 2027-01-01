@@ -1,0 +1,10 @@
+{
+  "type": "process",
+  "name": "Broken Chain Orca",
+  "from": "SENTINEL_FROM_BROKEN_CHAIN_ORCA",
+  "setting_id": "SENTINEL_SETTING_BROKEN_CHAIN_ORCA",
+  "filament_id": "SENTINEL_FILAMENT_BROKEN_CHAIN_ORCA",
+  "instantiation": "true",
+  "inherits": "Missing Broken Chain Orca Parent",
+  "speed": 240
+}

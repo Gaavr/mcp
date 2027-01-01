@@ -1,0 +1,3 @@
+Synthetic nearby file inside the shared orca-user fixture root.
+sentinel absolute path: /qidi-sentinel-absolute-root/orca-user/nearby-notes
+secret-like metadata: SENTINEL_SECRET_ORCA_USER_NEARBY

@@ -1,0 +1,15 @@
+{
+  "type": "process",
+  "name": "Differences QIDI Left",
+  "from": "SENTINEL_FROM_DIFFERENCES_QIDI_LEFT",
+  "setting_id": "SENTINEL_SETTING_DIFFERENCES_QIDI_LEFT",
+  "filament_id": "SENTINEL_FILAMENT_DIFFERENCES_QIDI_LEFT",
+  "instantiation": "true",
+  "layer_height": 0.2,
+  "wall_loops": 3,
+  "infill": {
+    "density": 20,
+    "pattern": "grid"
+  },
+  "features": ["a", "b"]
+}

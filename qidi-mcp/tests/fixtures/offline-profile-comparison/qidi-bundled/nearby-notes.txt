@@ -1,0 +1,3 @@
+Synthetic nearby file inside the shared qidi-bundled fixture root.
+sentinel absolute path: /qidi-sentinel-absolute-root/qidi-bundled/nearby-notes
+secret-like metadata: SENTINEL_SECRET_QIDI_BUNDLED_NEARBY

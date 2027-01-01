@@ -1,0 +1,15 @@
+{
+  "type": "process",
+  "name": "Cross Slicer Differences QIDI",
+  "from": "SENTINEL_FROM_DIFFERENCES_CROSS_SLICER_QIDI",
+  "setting_id": "SENTINEL_SETTING_DIFFERENCES_CROSS_SLICER_QIDI",
+  "filament_id": "SENTINEL_FILAMENT_DIFFERENCES_CROSS_SLICER_QIDI",
+  "instantiation": "true",
+  "layer_height": 0.2,
+  "speed": 120,
+  "qidi_only": true,
+  "shared_object": {
+    "common": 1,
+    "left_specific": "qidi"
+  }
+}

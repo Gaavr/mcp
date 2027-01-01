@@ -1,0 +1,20 @@
+# Synthetic configuration template for the shared offline profile comparison
+# fixture set. Each test copies this file into its own temporary configuration
+# location and replaces only the four root marker paths below with its own
+# temporary fixture-copy roots. Never configure the checked-in fixture
+# directory or any real slicer profile root.
+
+[printer]
+base_url = "http://sentinel-config-printer.invalid:7125"
+api_key = "SENTINEL_CONFIG_API_KEY_SECRET"
+timeout_ms = 4321
+
+[profiles]
+qidi_studio_roots = [
+  "/qidi-sentinel-absolute-root/template/qidi-bundled",
+  "/qidi-sentinel-absolute-root/template/qidi-user",
+]
+orca_slicer_roots = [
+  "/qidi-sentinel-absolute-root/template/orca-bundled",
+  "/qidi-sentinel-absolute-root/template/orca-user",
+]

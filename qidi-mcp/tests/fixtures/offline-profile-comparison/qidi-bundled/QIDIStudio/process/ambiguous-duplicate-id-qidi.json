@@ -1,0 +1,10 @@
+{
+  "type": "process",
+  "name": "Ambiguous Duplicate QIDI",
+  "from": "SENTINEL_FROM_AMBIGUOUS_DUPLICATE_QIDI",
+  "setting_id": "SENTINEL_SETTING_AMBIGUOUS_DUPLICATE_QIDI",
+  "filament_id": "SENTINEL_FILAMENT_AMBIGUOUS_DUPLICATE_QIDI",
+  "instantiation": "true",
+  "speed": 130,
+  "wall_loops": 2
+}

@@ -1,0 +1,10 @@
+{
+  "type": "process",
+  "name": "Broken Chain QIDI",
+  "from": "SENTINEL_FROM_BROKEN_CHAIN_QIDI",
+  "setting_id": "SENTINEL_SETTING_BROKEN_CHAIN_QIDI",
+  "filament_id": "SENTINEL_FILAMENT_BROKEN_CHAIN_QIDI",
+  "instantiation": "true",
+  "inherits": "Missing Broken Chain QIDI Parent",
+  "speed": 140
+}
