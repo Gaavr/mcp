@@ -2,9 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use qidi_mcp::model::{Error, PresetKind, PresetOrigin, ProfileSelector, Slicer};
-use qidi_mcp::profiles::resolve_effective_preset_from_roots;
-use qidi_mcp::roots::ProfileRoot;
+use qidi_mcp::comparison::diff_values;
+use qidi_mcp::config::{ConfigFile, ProfileConfig};
+use qidi_mcp::model::{DifferenceState, Error, PresetKind, PresetOrigin, ProfileSelector, Slicer};
+use qidi_mcp::profiles::{resolve_effective_preset, resolve_effective_preset_from_roots};
+use qidi_mcp::roots::{Platform, ProfileRoot, RootEnvironment};
 use serde_json::{Value, json};
 
 struct TempDir {
@@ -481,4 +483,319 @@ fn duplicate_parent_identity_is_ambiguous_regardless_of_root_order() {
         );
         assert!(!error.message().contains(&dir.path().display().to_string()));
     }
+}
+
+fn toml_paths(paths: &[&Path]) -> String {
+    paths
+        .iter()
+        .map(|path| format!("\"{}\"", path.display()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn synthetic_profile_config(
+    dir: &Path,
+    qidi_roots: &[&Path],
+    orca_roots: &[&Path],
+) -> ProfileConfig {
+    assert!(
+        !qidi_roots.is_empty() && !orca_roots.is_empty(),
+        "synthetic configuration requires non-empty explicit roots for both slicers"
+    );
+    for path in qidi_roots.iter().chain(orca_roots) {
+        assert!(
+            path.is_dir(),
+            "configured root must exist: {}",
+            path.display()
+        );
+    }
+    let contents = format!(
+        "[profiles]\nqidi_studio_roots = [{}]\norca_slicer_roots = [{}]\n",
+        toml_paths(qidi_roots),
+        toml_paths(orca_roots)
+    );
+    let config_path = dir.join("synthetic-qidic.toml");
+    fs::write(&config_path, contents).expect("write synthetic configuration");
+    ConfigFile::new(&config_path)
+        .profiles()
+        .expect("valid synthetic profile configuration")
+}
+
+fn synthetic_env(dir: &Path) -> RootEnvironment {
+    let home = dir.join("synthetic-home");
+    let xdg = dir.join("synthetic-xdg");
+    fs::create_dir_all(&home).expect("create synthetic home");
+    fs::create_dir_all(&xdg).expect("create synthetic xdg config home");
+    RootEnvironment {
+        platform: Platform::Linux,
+        home,
+        xdg_config_home: Some(xdg),
+        applications_dir: dir.join("synthetic-applications"),
+        system_data_dirs: Vec::new(),
+    }
+}
+
+fn filament_selector(id: &str) -> ProfileSelector {
+    ProfileSelector {
+        slicer: Slicer::OrcaSlicer,
+        kind: PresetKind::Filament,
+        origin: Some(PresetOrigin::User),
+        id: id.to_string(),
+    }
+}
+
+#[test]
+fn synthetic_config_merges_three_level_chain_with_child_precedence() {
+    let dir = TempDir::new();
+    let qidi_root = dir.path().join("qidi-user");
+    let orca_root = dir.path().join("orca-user");
+    fs::create_dir_all(&qidi_root).expect("create synthetic qidi root");
+    write_preset(
+        &orca_root,
+        "process/Base.json",
+        &json!({
+            "type": "process",
+            "name": "Base",
+            "from": "User",
+            "inherits": null,
+            "instantiation": "false",
+            "setting_id": "base-setting",
+            "filament_id": "base-filament",
+            "speed": 100,
+            "base_only": "grandparent-survivor",
+            "layers": {
+                "count": 3,
+                "pattern": "base-pattern",
+                "nested": {
+                    "keep": "grandparent",
+                    "base": true,
+                    "name": "nested-name-base"
+                }
+            },
+            "unknown": {
+                "base": 1,
+                "overridden": "base"
+            }
+        }),
+    );
+    write_preset(
+        &orca_root,
+        "process/Middle.json",
+        &json!({
+            "type": "process",
+            "name": "Middle",
+            "from": "User",
+            "inherits": "Base",
+            "instantiation": "true",
+            "setting_id": "middle-setting",
+            "filament_id": "middle-filament",
+            "speed": 150,
+            "layers": {
+                "count": 4,
+                "nested": {
+                    "keep": "middle-override",
+                    "name": "nested-name-middle"
+                }
+            },
+            "unknown": {
+                "middle": 2,
+                "overridden": "middle"
+            }
+        }),
+    );
+    write_preset(
+        &orca_root,
+        "process/Child.json",
+        &json!({
+            "type": "process",
+            "name": "Child",
+            "from": "User",
+            "inherits": "Middle",
+            "instantiation": "true",
+            "setting_id": "child-setting",
+            "filament_id": "child-filament",
+            "speed": 200,
+            "child_only": "child-value",
+            "layers": {
+                "pattern": "child-pattern",
+                "nested": {
+                    "child": "added",
+                    "name": "nested-name-child"
+                }
+            },
+            "unknown": {
+                "child": 3
+            }
+        }),
+    );
+
+    let profiles =
+        synthetic_profile_config(dir.path(), &[qidi_root.as_path()], &[orca_root.as_path()]);
+    let env = synthetic_env(dir.path());
+    let resolved = resolve_effective_preset(&profiles, &env, &process_selector("process/Child"))
+        .expect("three-level chain resolves through synthetic configuration");
+
+    assert_eq!(resolved.summary.name, "Child");
+    assert_eq!(
+        resolved.values,
+        json!({
+            "speed": 200,
+            "base_only": "grandparent-survivor",
+            "child_only": "child-value",
+            "layers": {
+                "count": 4,
+                "pattern": "child-pattern",
+                "nested": {
+                    "keep": "middle-override",
+                    "base": true,
+                    "child": "added",
+                    "name": "nested-name-child"
+                }
+            },
+            "unknown": {
+                "base": 1,
+                "middle": 2,
+                "overridden": "middle",
+                "child": 3
+            }
+        })
+    );
+    let object = resolved.values.as_object().expect("effective object");
+    for metadata in [
+        "type",
+        "name",
+        "from",
+        "inherits",
+        "instantiation",
+        "setting_id",
+        "filament_id",
+    ] {
+        assert!(
+            !object.contains_key(metadata),
+            "top-level metadata key must be excluded: {metadata}"
+        );
+    }
+    assert!(
+        object
+            .get("layers")
+            .and_then(Value::as_object)
+            .and_then(|layers| layers.get("nested"))
+            .and_then(Value::as_object)
+            .is_some_and(|nested| nested.contains_key("name")),
+        "nested keys sharing metadata names remain ordinary values"
+    );
+}
+
+#[test]
+fn shared_filament_library_in_second_orca_root_participates_in_comparison() {
+    let dir = TempDir::new();
+    let qidi_root = dir.path().join("qidi-user");
+    let orca_primary = dir.path().join("orca-user-primary");
+    let orca_library = dir.path().join("orca-user-library");
+
+    write_preset(
+        &qidi_root,
+        "filament/Reference Filament.json",
+        &json!({
+            "type": "filament",
+            "name": "Reference Filament",
+            "from": "User",
+            "instantiation": "true",
+            "setting_id": "reference-setting",
+            "filament_id": "reference-filament",
+            "temperature": 205,
+            "library_only": "reference-value",
+            "cooling": { "fan": 80, "layer": 3 }
+        }),
+    );
+    write_preset(
+        &orca_primary,
+        "filament/My PLA.json",
+        &json!({
+            "type": "filament",
+            "name": "My PLA",
+            "from": "User",
+            "inherits": "Library PLA",
+            "instantiation": "true",
+            "setting_id": "my-pla-setting",
+            "filament_id": "my-pla-filament",
+            "temperature": 205,
+            "cooling": { "fan": 80 }
+        }),
+    );
+    write_preset(
+        &orca_library,
+        "filament/Library PLA.json",
+        &json!({
+            "type": "filament",
+            "name": "Library PLA",
+            "from": "system",
+            "instantiation": "false",
+            "setting_id": "library-setting",
+            "filament_id": "library-filament",
+            "temperature": 215,
+            "library_only": "library-base-value",
+            "cooling": { "fan": 100, "layer": 2 }
+        }),
+    );
+
+    let profiles = synthetic_profile_config(
+        dir.path(),
+        &[qidi_root.as_path()],
+        &[orca_primary.as_path(), orca_library.as_path()],
+    );
+    assert_eq!(profiles.qidi_studio_roots().len(), 1);
+    assert_eq!(profiles.orca_slicer_roots().len(), 2);
+    let env = synthetic_env(dir.path());
+
+    let selected = resolve_effective_preset(&profiles, &env, &filament_selector("filament/My PLA"))
+        .expect("filament parent resolves from the second configured OrcaSlicer root");
+    assert_eq!(
+        selected.values,
+        json!({
+            "temperature": 205,
+            "library_only": "library-base-value",
+            "cooling": { "fan": 80, "layer": 2 }
+        })
+    );
+    let selected_object = selected.values.as_object().expect("effective object");
+    for metadata in [
+        "type",
+        "name",
+        "from",
+        "inherits",
+        "instantiation",
+        "setting_id",
+        "filament_id",
+    ] {
+        assert!(
+            !selected_object.contains_key(metadata),
+            "top-level metadata key must be excluded: {metadata}"
+        );
+    }
+
+    let reference = resolve_effective_preset(
+        &profiles,
+        &env,
+        &ProfileSelector {
+            slicer: Slicer::QidiStudio,
+            kind: PresetKind::Filament,
+            origin: Some(PresetOrigin::User),
+            id: "filament/Reference Filament".to_string(),
+        },
+    )
+    .expect("QIDI Studio reference filament resolves");
+    let differences = diff_values(&selected.values, &reference.values);
+
+    assert_eq!(differences.len(), 2);
+    assert_eq!(differences[0].path, vec!["cooling", "layer"]);
+    assert_eq!(differences[0].left.state, DifferenceState::Value);
+    assert_eq!(differences[0].left.value, json!(2));
+    assert_eq!(differences[0].right.state, DifferenceState::Value);
+    assert_eq!(differences[0].right.value, json!(3));
+    assert_eq!(differences[1].path, vec!["library_only"]);
+    assert_eq!(differences[1].left.state, DifferenceState::Value);
+    assert_eq!(differences[1].left.value, json!("library-base-value"));
+    assert_eq!(differences[1].right.state, DifferenceState::Value);
+    assert_eq!(differences[1].right.value, json!("reference-value"));
 }
