@@ -799,3 +799,184 @@ fn shared_filament_library_in_second_orca_root_participates_in_comparison() {
     assert_eq!(differences[1].right.state, DifferenceState::Value);
     assert_eq!(differences[1].right.value, json!("reference-value"));
 }
+
+#[test]
+fn synthetic_config_merges_null_and_array_semantics() {
+    let dir = TempDir::new();
+    let qidi_root = dir.path().join("qidi-user");
+    let orca_root = dir.path().join("orca-user");
+    fs::create_dir_all(&qidi_root).expect("create synthetic qidi root");
+    write_preset(
+        &orca_root,
+        "process/Base.json",
+        &json!({
+            "type": "process",
+            "name": "Base",
+            "from": "User",
+            "inherits": null,
+            "instantiation": "false",
+            "setting_id": "base-setting",
+            "filament_id": "base-filament",
+            "replaced_by_null": "inherited-value",
+            "inherited_null": null,
+            "array_replaced": ["base-one", "base-two"],
+            "array_of_objects": [
+                { "keep": 1, "only_base": 2 },
+                { "second": 3 }
+            ],
+            "array_emptied": [1, 2, 3],
+            "nested": {
+                "kept": "nested-inherited",
+                "replaced_by_null": "nested-value",
+                "inherited_null": null,
+                "array": [{ "one": 1, "keep": "base" }]
+            }
+        }),
+    );
+    write_preset(
+        &orca_root,
+        "process/Child.json",
+        &json!({
+            "type": "process",
+            "name": "Child",
+            "from": "User",
+            "inherits": "Base",
+            "replaced_by_null": null,
+            "array_replaced": ["child-only"],
+            "array_of_objects": [{ "keep": 9 }],
+            "array_emptied": [],
+            "nested": {
+                "replaced_by_null": null,
+                "array": [{ "two": 2 }]
+            }
+        }),
+    );
+
+    let profiles =
+        synthetic_profile_config(dir.path(), &[qidi_root.as_path()], &[orca_root.as_path()]);
+    let env = synthetic_env(dir.path());
+    let resolved = resolve_effective_preset(&profiles, &env, &process_selector("process/Child"))
+        .expect("validated chain resolves null and array semantics");
+
+    assert_eq!(
+        resolved.values,
+        json!({
+            "replaced_by_null": null,
+            "inherited_null": null,
+            "array_replaced": ["child-only"],
+            "array_of_objects": [{ "keep": 9 }],
+            "array_emptied": [],
+            "nested": {
+                "kept": "nested-inherited",
+                "replaced_by_null": null,
+                "inherited_null": null,
+                "array": [{ "two": 2 }]
+            }
+        })
+    );
+    let object = resolved.values.as_object().expect("effective object");
+    assert!(
+        !object.contains_key("never_present"),
+        "a key absent from the whole chain stays missing"
+    );
+    assert_eq!(object["replaced_by_null"], Value::Null);
+    assert_eq!(object["inherited_null"], Value::Null);
+    assert_eq!(
+        object["array_replaced"],
+        json!(["child-only"]),
+        "child arrays replace inherited arrays without concatenation"
+    );
+    assert_eq!(
+        object["array_of_objects"],
+        json!([{ "keep": 9 }]),
+        "child arrays replace inherited arrays without element merging"
+    );
+    assert_eq!(
+        object["array_emptied"],
+        json!([]),
+        "empty child array overrides inherited array"
+    );
+}
+
+#[test]
+fn synthetic_config_preserves_array_order_for_comparison() {
+    let dir = TempDir::new();
+    let qidi_root = dir.path().join("qidi-user");
+    let orca_root = dir.path().join("orca-user");
+    write_preset(
+        &orca_root,
+        "process/Base.json",
+        &json!({
+            "type": "process",
+            "name": "Base",
+            "from": "User",
+            "inherits": null,
+            "ordered": ["first", "second", "third"],
+            "object_items": [{ "a": 1, "b": 2 }],
+            "empty_list": []
+        }),
+    );
+    write_preset(
+        &orca_root,
+        "process/Child.json",
+        &json!({
+            "type": "process",
+            "name": "Child",
+            "from": "User",
+            "inherits": "Base",
+            "ordered": ["third", "second", "first"],
+            "object_items": [{ "b": 2, "a": 1 }]
+        }),
+    );
+    write_preset(
+        &qidi_root,
+        "process/Reference.json",
+        &json!({
+            "type": "process",
+            "name": "Reference",
+            "from": "User",
+            "inherits": null,
+            "ordered": ["third", "second", "first"],
+            "object_items": [{ "a": 1, "b": 2 }],
+            "empty_list": []
+        }),
+    );
+
+    let profiles =
+        synthetic_profile_config(dir.path(), &[qidi_root.as_path()], &[orca_root.as_path()]);
+    let env = synthetic_env(dir.path());
+    let base = resolve_effective_preset(&profiles, &env, &process_selector("process/Base"))
+        .expect("base resolves");
+    let child = resolve_effective_preset(&profiles, &env, &process_selector("process/Child"))
+        .expect("child resolves");
+    let reference = resolve_effective_preset(
+        &profiles,
+        &env,
+        &ProfileSelector {
+            slicer: Slicer::QidiStudio,
+            kind: PresetKind::Process,
+            origin: Some(PresetOrigin::User),
+            id: "process/Reference".to_string(),
+        },
+    )
+    .expect("QIDI Studio reference resolves");
+
+    assert_eq!(base.values["ordered"], json!(["first", "second", "third"]));
+    assert_eq!(child.values["ordered"], json!(["third", "second", "first"]));
+    assert!(
+        diff_values(&child.values, &reference.values).is_empty(),
+        "equal arrays in the same order compare equal despite different object key order"
+    );
+
+    let differences = diff_values(&base.values, &reference.values);
+    assert_eq!(differences.len(), 1);
+    assert_eq!(differences[0].path, vec!["ordered"]);
+    assert_eq!(
+        differences[0].left.value,
+        json!(["first", "second", "third"])
+    );
+    assert_eq!(
+        differences[0].right.value,
+        json!(["third", "second", "first"])
+    );
+}
