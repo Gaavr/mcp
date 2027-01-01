@@ -14,6 +14,63 @@ fn side(state: DifferenceState, value: Value) -> DifferenceSide {
 }
 
 #[test]
+fn identical_inputs_yield_zero_differences() {
+    let synthetic = json!({
+        "layer_height": 0.2,
+        "wall_loops": 3,
+        "retraction": { "enabled": true, "length": 0.8, "speed": 40.0 },
+        "tags": ["qidi", "synthetic"],
+        "empty_list": [],
+        "empty_text": "",
+        "explicit_null": null,
+        "nested": { "list": [{ "b": 2, "a": 1 }, null], "flag": false },
+        "unicode": "печать слоя"
+    });
+
+    assert!(diff_values(&synthetic, &synthetic).is_empty());
+    assert!(diff_values(&synthetic, &synthetic.clone()).is_empty());
+    assert!(diff_values(&json!({}), &json!({})).is_empty());
+    assert!(diff_values(&json!(null), &json!(null)).is_empty());
+    assert!(diff_values(&json!(""), &json!("")).is_empty());
+    assert!(diff_values(&json!([]), &json!([])).is_empty());
+}
+
+#[test]
+fn identical_effective_values_in_different_key_order_yield_zero_differences() {
+    let left: Value = serde_json::from_str(
+        r#"{
+            "settings": {
+                "outer": { "inner": [1, { "z": 1, "a": null }, ""] },
+                "empty_list": [],
+                "empty_text": "",
+                "flag": true,
+                "count": 2,
+                "ratio": 2.0
+            },
+            "name": "synthetic"
+        }"#,
+    )
+    .expect("left JSON");
+    let right: Value = serde_json::from_str(
+        r#"{
+            "name": "synthetic",
+            "settings": {
+                "ratio": 2,
+                "count": 2.0,
+                "flag": true,
+                "empty_text": "",
+                "empty_list": [],
+                "outer": { "inner": [1.0, { "a": null, "z": 1 }, ""] }
+            }
+        }"#,
+    )
+    .expect("right JSON");
+
+    assert!(diff_values(&left, &right).is_empty());
+    assert!(diff_values(&right, &left).is_empty());
+}
+
+#[test]
 fn missing_null_and_empty_states_are_distinct() {
     let left = json!({});
     let right = json!({
