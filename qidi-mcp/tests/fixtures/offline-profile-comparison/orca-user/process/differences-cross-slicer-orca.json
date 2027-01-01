@@ -1,0 +1,15 @@
+{
+  "type": "process",
+  "name": "Cross Slicer Differences Orca",
+  "from": "SENTINEL_FROM_DIFFERENCES_CROSS_SLICER_ORCA",
+  "setting_id": "SENTINEL_SETTING_DIFFERENCES_CROSS_SLICER_ORCA",
+  "filament_id": "SENTINEL_FILAMENT_DIFFERENCES_CROSS_SLICER_ORCA",
+  "instantiation": "true",
+  "layer_height": 0.24,
+  "speed": 120,
+  "orca_only": true,
+  "shared_object": {
+    "common": 1,
+    "right_specific": "orca"
+  }
+}

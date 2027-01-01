@@ -1,0 +1,11 @@
+{
+  "type": "process",
+  "name": "Cross Slicer Same Name Process",
+  "from": "SENTINEL_FROM_CROSS_SLICER_SAME_NAME_QIDI",
+  "setting_id": "SENTINEL_SETTING_CROSS_SLICER_SAME_NAME_QIDI",
+  "filament_id": "SENTINEL_FILAMENT_CROSS_SLICER_SAME_NAME_QIDI",
+  "instantiation": "true",
+  "speed": 120,
+  "layer_height": 0.2,
+  "origin_probe": "qidi-bundled"
+}

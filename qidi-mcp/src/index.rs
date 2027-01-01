@@ -15,7 +15,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::model::{PresetKind, PresetOrigin, PresetSummary, Slicer};
 use crate::roots::ProfileRoot;
@@ -32,6 +32,16 @@ const VENDOR_LISTS: [(&str, PresetKind); 3] = [
     ("filament_list", PresetKind::Filament),
 ];
 
+const METADATA_KEYS: [&str; 7] = [
+    "type",
+    "name",
+    "from",
+    "inherits",
+    "instantiation",
+    "setting_id",
+    "filament_id",
+];
+
 /// One indexed slicer preset with its resolved inheritance status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexEntry {
@@ -40,6 +50,8 @@ pub struct IndexEntry {
     pub selectable: bool,
     /// Whether the complete inheritance chain resolved without errors.
     pub resolved: bool,
+    /// Validation failure message for this entry, if resolution failed.
+    pub(crate) failure: Option<String>,
 }
 
 /// An indexing problem isolated to one source or preset entry.
@@ -54,11 +66,52 @@ pub struct IndexDiagnostic {
     pub message: String,
 }
 
+/// A parsed preset candidate before duplicate identities are collapsed.
+///
+/// Selector resolution counts every matching candidate across all roots, so
+/// candidates keep duplicates that the collapsed listing index omits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectorCandidate {
+    pub summary: PresetSummary,
+    pub selectable: bool,
+    /// Position of this candidate's validated record in the sorted record slice.
+    pub record_index: usize,
+}
+
+/// Final validation state of one parsed preset record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Resolution {
+    Pending,
+    Resolved,
+    Failed(String),
+}
+
+/// One parsed preset with its validated inheritance link and optional body.
+///
+/// Every candidate, including duplicate identities, keeps its own record so
+/// root order never selects a parent or selected candidate's body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PresetRecord {
+    summary: PresetSummary,
+    inherits: Option<String>,
+    selectable: bool,
+    resolution: Resolution,
+    /// Position of the validated parent in the final sorted record slice.
+    parent: Option<usize>,
+    /// Parsed preset body, present only when values were requested.
+    values: Option<Map<String, Value>>,
+}
+
 /// Index of local presets for one slicer.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// Equality includes retained preset bodies, so an index that can merge
+/// effective values never compares equal to one that cannot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PresetIndex {
     entries: Vec<IndexEntry>,
     diagnostics: Vec<IndexDiagnostic>,
+    candidates: Vec<SelectorCandidate>,
+    records: Vec<PresetRecord>,
 }
 
 impl PresetIndex {
@@ -68,7 +121,17 @@ impl PresetIndex {
     /// file or preset entry are isolated and do not prevent valid entries from
     /// being indexed.
     pub(crate) fn build(slicer: Slicer, roots: &[ProfileRoot]) -> Self {
-        let mut builder = Builder::new(slicer);
+        Self::build_internal(slicer, roots, false)
+    }
+
+    /// Index all existing roots for `slicer`, retaining parsed preset bodies so
+    /// effective values can be merged.
+    pub(crate) fn build_with_values(slicer: Slicer, roots: &[ProfileRoot]) -> Self {
+        Self::build_internal(slicer, roots, true)
+    }
+
+    fn build_internal(slicer: Slicer, roots: &[ProfileRoot], retain_values: bool) -> Self {
+        let mut builder = Builder::new(slicer, retain_values);
         for root in roots {
             if root.slicer != slicer || !root.path.is_dir() {
                 continue;
@@ -99,42 +162,126 @@ impl PresetIndex {
             .map(|entry| entry.summary.clone())
             .collect()
     }
+
+    /// Every parsed preset candidate, including duplicate identities.
+    pub(crate) fn selector_candidates(&self) -> &[SelectorCandidate] {
+        &self.candidates
+    }
+
+    /// Validation failure message for one sorted preset record, if any.
+    pub(crate) fn preset_failure(&self, record_index: usize) -> Option<&str> {
+        match &self.records.get(record_index)?.resolution {
+            Resolution::Failed(message) => Some(message.as_str()),
+            Resolution::Pending | Resolution::Resolved => None,
+        }
+    }
+
+    /// Merge the validated inheritance chain for one preset record.
+    ///
+    /// Returns `None` when the record is unknown, its inheritance validation
+    /// failed, its preset body was not retained, or its chain cannot be
+    /// followed by validated parent links. No partial result is produced.
+    pub(crate) fn effective_values(&self, record_index: usize) -> Option<Value> {
+        let record = self.records.get(record_index)?;
+        if !matches!(record.resolution, Resolution::Resolved) {
+            return None;
+        }
+        let mut chain = Vec::new();
+        let mut visited = HashSet::new();
+        let mut current = record_index;
+        loop {
+            if !visited.insert(current) {
+                return None;
+            }
+            let member = self.records.get(current)?;
+            if !matches!(member.resolution, Resolution::Resolved) {
+                return None;
+            }
+            chain.push(current);
+            match (member.inherits.as_deref(), member.parent) {
+                (Some(_), Some(parent)) => current = parent,
+                (None, None) => break,
+                _ => return None,
+            }
+        }
+        let mut effective = Map::new();
+        for member_index in chain.into_iter().rev() {
+            let object = self.records.get(member_index)?.values.as_ref()?;
+            for (key, value) in object {
+                if METADATA_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                merge_entry(&mut effective, key, value);
+            }
+        }
+        Some(Value::Object(effective))
+    }
+}
+
+fn merge_entry(effective: &mut Map<String, Value>, key: &str, value: &Value) {
+    match (effective.get_mut(key), value) {
+        (Some(Value::Object(base)), Value::Object(overlay)) => merge_objects(base, overlay),
+        _ => {
+            effective.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
+fn merge_objects(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
+    for (key, value) in overlay {
+        merge_entry(base, key, value);
+    }
 }
 
 struct Builder {
     slicer: Slicer,
-    entries: Vec<IndexEntry>,
+    retain_values: bool,
+    records: Vec<PresetRecord>,
     diagnostics: Vec<IndexDiagnostic>,
     seen: HashSet<(PresetKind, PresetOrigin, String)>,
 }
 
 impl Builder {
-    fn new(slicer: Slicer) -> Self {
+    fn new(slicer: Slicer, retain_values: bool) -> Self {
         Self {
             slicer,
-            entries: Vec::new(),
+            retain_values,
+            records: Vec::new(),
             diagnostics: Vec::new(),
             seen: HashSet::new(),
         }
     }
 
     fn insert(&mut self, origin: PresetOrigin, kind: PresetKind, id: String, parsed: ParsedPreset) {
+        let ParsedPreset {
+            name,
+            inherits,
+            selectable,
+            values,
+        } = parsed;
+        let summary = PresetSummary {
+            slicer: self.slicer,
+            kind,
+            origin,
+            id: id.clone(),
+            name,
+        };
+
         let key = (kind, origin, id.clone());
         if !self.seen.insert(key) {
             self.diagnostic(origin, Some(kind), id, "duplicate preset identity");
-            return;
         }
-        self.entries.push(IndexEntry {
-            summary: PresetSummary {
-                slicer: self.slicer,
-                kind,
-                origin,
-                id,
-                name: parsed.name,
+        self.records.push(PresetRecord {
+            summary,
+            inherits,
+            selectable,
+            resolution: Resolution::Pending,
+            parent: None,
+            values: if self.retain_values {
+                Some(values)
+            } else {
+                None
             },
-            inherits: parsed.inherits,
-            selectable: parsed.selectable,
-            resolved: false,
         });
     }
 
@@ -154,27 +301,100 @@ impl Builder {
     }
 
     fn finish(mut self) -> PresetIndex {
-        resolve_entries(&mut self.entries, &mut self.diagnostics);
+        resolve_records(&mut self.records, &mut self.diagnostics);
 
-        let mut order: Vec<usize> = (0..self.entries.len()).collect();
+        let mut order: Vec<usize> = (0..self.records.len()).collect();
         order.sort_by(|&left, &right| {
-            let left_entry = &self.entries[left];
-            let right_entry = &self.entries[right];
+            let left_record = &self.records[left];
+            let right_record = &self.records[right];
             (
-                kind_rank(left_entry.summary.kind),
-                origin_rank(left_entry.summary.origin),
-                &left_entry.summary.id,
+                kind_rank(left_record.summary.kind),
+                origin_rank(left_record.summary.origin),
+                left_record.summary.id.as_str(),
+                !left_record.selectable,
+                left_record.summary.name.as_str(),
+                left_record.inherits.as_deref(),
             )
                 .cmp(&(
-                    kind_rank(right_entry.summary.kind),
-                    origin_rank(right_entry.summary.origin),
-                    &right_entry.summary.id,
+                    kind_rank(right_record.summary.kind),
+                    origin_rank(right_record.summary.origin),
+                    right_record.summary.id.as_str(),
+                    !right_record.selectable,
+                    right_record.summary.name.as_str(),
+                    right_record.inherits.as_deref(),
+                ))
+                .then_with(|| compare_record_values(&left_record.values, &right_record.values))
+        });
+        let mut position_of = vec![0usize; self.records.len()];
+        for (new_index, &old_index) in order.iter().enumerate() {
+            position_of[old_index] = new_index;
+        }
+        let mut slots: Vec<Option<PresetRecord>> = self.records.into_iter().map(Some).collect();
+        let mut records = Vec::with_capacity(slots.len());
+        for old_index in order {
+            let mut record = slots[old_index]
+                .take()
+                .expect("ordered record slot is present");
+            record.parent = record.parent.map(|parent| position_of[parent]);
+            records.push(record);
+        }
+
+        let mut entries = Vec::new();
+        let mut previous_identity: Option<(PresetKind, PresetOrigin, String)> = None;
+        for record in &records {
+            let identity = (
+                record.summary.kind,
+                record.summary.origin,
+                record.summary.id.clone(),
+            );
+            if previous_identity.as_ref() == Some(&identity) {
+                continue;
+            }
+            previous_identity = Some(identity);
+            let (resolved, failure) = match &record.resolution {
+                Resolution::Resolved => (true, None),
+                Resolution::Failed(message) => (false, Some(message.clone())),
+                Resolution::Pending => {
+                    unreachable!("record validation settles before index construction")
+                }
+            };
+            entries.push(IndexEntry {
+                summary: record.summary.clone(),
+                inherits: record.inherits.clone(),
+                selectable: record.selectable,
+                resolved,
+                failure,
+            });
+        }
+
+        let mut candidates: Vec<SelectorCandidate> = records
+            .iter()
+            .enumerate()
+            .map(|(record_index, record)| SelectorCandidate {
+                summary: record.summary.clone(),
+                selectable: record.selectable,
+                record_index,
+            })
+            .collect();
+        candidates.sort_by(|left, right| {
+            (
+                kind_rank(left.summary.kind),
+                origin_rank(left.summary.origin),
+                left.summary.id.as_str(),
+                left.summary.name.as_str(),
+                left.selectable,
+                left.record_index,
+            )
+                .cmp(&(
+                    kind_rank(right.summary.kind),
+                    origin_rank(right.summary.origin),
+                    right.summary.id.as_str(),
+                    right.summary.name.as_str(),
+                    right.selectable,
+                    right.record_index,
                 ))
         });
-        let entries = order
-            .iter()
-            .map(|&index| self.entries[index].clone())
-            .collect();
+
         self.diagnostics.sort_by(|left, right| {
             (
                 origin_rank(left.origin),
@@ -192,8 +412,23 @@ impl Builder {
         PresetIndex {
             entries,
             diagnostics: self.diagnostics,
+            candidates,
+            records,
         }
     }
+}
+
+fn compare_record_values(
+    left: &Option<Map<String, Value>>,
+    right: &Option<Map<String, Value>>,
+) -> std::cmp::Ordering {
+    let left = left
+        .as_ref()
+        .and_then(|object| serde_json::to_string(object).ok());
+    let right = right
+        .as_ref()
+        .and_then(|object| serde_json::to_string(object).ok());
+    left.cmp(&right)
 }
 
 #[derive(Debug, Clone)]
@@ -251,13 +486,19 @@ impl ResolveFailure {
     }
 }
 
-fn resolve_entries(entries: &mut [IndexEntry], diagnostics: &mut Vec<IndexDiagnostic>) {
-    let results = {
-        let mut resolver = Resolver::new(entries, diagnostics);
-        resolver.resolve_all()
+fn resolve_records(records: &mut [PresetRecord], diagnostics: &mut Vec<IndexDiagnostic>) {
+    let (results, parents) = {
+        let mut resolver = Resolver::new(records, diagnostics);
+        let results = resolver.resolve_all();
+        let parents = resolver.parents.clone();
+        (results, parents)
     };
-    for (entry, result) in entries.iter_mut().zip(results) {
-        entry.resolved = result.is_ok();
+    for ((record, result), parent) in records.iter_mut().zip(results).zip(parents) {
+        record.resolution = match result {
+            Ok(()) => Resolution::Resolved,
+            Err(failure) => Resolution::Failed(failure.message()),
+        };
+        record.parent = parent;
     }
 }
 
@@ -268,34 +509,37 @@ enum ResolutionState {
 }
 
 struct Resolver<'a> {
-    entries: &'a [IndexEntry],
+    records: &'a [PresetRecord],
     by_name: HashMap<(PresetKind, String), Vec<usize>>,
     states: Vec<ResolutionState>,
+    parents: Vec<Option<usize>>,
     stack: Vec<usize>,
     diagnostics: &'a mut Vec<IndexDiagnostic>,
 }
 
 impl<'a> Resolver<'a> {
-    fn new(entries: &'a [IndexEntry], diagnostics: &'a mut Vec<IndexDiagnostic>) -> Self {
+    fn new(records: &'a [PresetRecord], diagnostics: &'a mut Vec<IndexDiagnostic>) -> Self {
         let mut by_name: HashMap<(PresetKind, String), Vec<usize>> = HashMap::new();
-        for (index, entry) in entries.iter().enumerate() {
+        for (index, record) in records.iter().enumerate() {
             by_name
-                .entry((entry.summary.kind, entry.summary.name.clone()))
+                .entry((record.summary.kind, record.summary.name.clone()))
                 .or_default()
                 .push(index);
         }
-        let states = entries.iter().map(|_| ResolutionState::Pending).collect();
+        let states = records.iter().map(|_| ResolutionState::Pending).collect();
+        let parents = records.iter().map(|_| None).collect();
         Self {
-            entries,
+            records,
             by_name,
             states,
+            parents,
             stack: Vec::new(),
             diagnostics,
         }
     }
 
     fn resolve_all(&mut self) -> Vec<Result<(), ResolveFailure>> {
-        (0..self.entries.len())
+        (0..self.records.len())
             .map(|index| self.resolve_entry(index))
             .collect()
     }
@@ -313,10 +557,10 @@ impl<'a> Resolver<'a> {
         self.states[index] = ResolutionState::Visiting;
         self.stack.push(index);
 
-        let entry = &self.entries[index];
-        let kind = entry.summary.kind;
-        let own_name = entry.summary.name.clone();
-        let inherits = entry.inherits.clone();
+        let record = &self.records[index];
+        let kind = record.summary.kind;
+        let own_name = record.summary.name.clone();
+        let inherits = record.inherits.clone();
 
         let result = match inherits {
             None => Ok(()),
@@ -349,6 +593,7 @@ impl<'a> Resolver<'a> {
                     })
                 } else {
                     let parent_index = candidates[0];
+                    self.parents[index] = Some(parent_index);
                     match self.resolve_entry(parent_index) {
                         Ok(()) => Ok(()),
                         Err(ResolveFailure::Cycle {
@@ -368,7 +613,7 @@ impl<'a> Resolver<'a> {
 
         self.stack.pop();
         if let Err(failure) = &result {
-            let summary = self.entries[index].summary.clone();
+            let summary = self.records[index].summary.clone();
             self.diagnostics.push(IndexDiagnostic {
                 origin: summary.origin,
                 kind: Some(summary.kind),
@@ -386,6 +631,7 @@ struct ParsedPreset {
     name: String,
     inherits: Option<String>,
     selectable: bool,
+    values: Map<String, Value>,
 }
 
 #[derive(Debug)]
@@ -683,9 +929,11 @@ fn parse_preset(
 ) -> Result<ParsedPreset, PresetFileError> {
     let value: Value = serde_json::from_str(contents)
         .map_err(|_| PresetFileError::Invalid("preset file is not valid JSON"))?;
-    let object = value.as_object().ok_or(PresetFileError::Invalid(
-        "preset file must contain a JSON object",
-    ))?;
+    let Value::Object(object) = value else {
+        return Err(PresetFileError::Invalid(
+            "preset file must contain a JSON object",
+        ));
+    };
 
     let name = match object.get("name") {
         Some(Value::String(name)) if !name.trim().is_empty() => name.clone(),
@@ -736,6 +984,7 @@ fn parse_preset(
         name,
         inherits,
         selectable,
+        values: object,
     })
 }
 
@@ -824,6 +1073,38 @@ fn id_from_relative(relative: &Path) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempRoot {
+        path: PathBuf,
+    }
+
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "qidi-mcp-index-test-{}-{label}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp directory");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_preset(root: &Path, relative: &str, value: &Value) {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create fixture directory");
+        }
+        fs::write(path, value.to_string()).expect("write preset");
+    }
 
     fn entry(origin: PresetOrigin, id: &str, name: &str, inherits: Option<&str>) -> IndexEntry {
         IndexEntry {
@@ -837,22 +1118,358 @@ mod tests {
             inherits: inherits.map(str::to_string),
             selectable: true,
             resolved: false,
+            failure: None,
         }
+    }
+
+    fn build_index(entries: Vec<IndexEntry>, objects: Vec<Value>) -> PresetIndex {
+        assert_eq!(entries.len(), objects.len());
+        let values = objects
+            .into_iter()
+            .map(|value| value.as_object().expect("object").clone());
+        let mut records: Vec<PresetRecord> = entries
+            .into_iter()
+            .zip(values)
+            .map(|(entry, values)| PresetRecord {
+                summary: entry.summary,
+                inherits: entry.inherits,
+                selectable: entry.selectable,
+                resolution: Resolution::Pending,
+                parent: None,
+                values: Some(values),
+            })
+            .collect();
+        let mut diagnostics = Vec::new();
+        resolve_records(&mut records, &mut diagnostics);
+        let entries = records
+            .iter()
+            .map(|record| {
+                let (resolved, failure) = match &record.resolution {
+                    Resolution::Resolved => (true, None),
+                    Resolution::Failed(message) => (false, Some(message.clone())),
+                    Resolution::Pending => panic!("record validation must settle"),
+                };
+                IndexEntry {
+                    summary: record.summary.clone(),
+                    inherits: record.inherits.clone(),
+                    selectable: record.selectable,
+                    resolved,
+                    failure,
+                }
+            })
+            .collect();
+        PresetIndex {
+            entries,
+            diagnostics,
+            candidates: Vec::new(),
+            records,
+        }
+    }
+
+    fn index_of(index: &PresetIndex, summary: &PresetSummary) -> usize {
+        index
+            .entries
+            .iter()
+            .position(|entry| entry.summary == *summary)
+            .expect("entry exists")
+    }
+
+    fn effective(index: &PresetIndex, summary: &PresetSummary) -> Value {
+        index
+            .effective_values(index_of(index, summary))
+            .expect("validated chain yields effective values")
+    }
+
+    #[test]
+    fn effective_values_follow_inherits_links_and_exclude_only_top_level_metadata() {
+        let base = entry(PresetOrigin::User, "process/Base", "Base", None);
+        let middle = entry(PresetOrigin::User, "process/Middle", "Middle", Some("Base"));
+        let child = entry(PresetOrigin::User, "process/Child", "Child", Some("Middle"));
+        let child_summary = child.summary.clone();
+        let nested_meta = json!({
+            "type": "nested-type",
+            "name": "nested-name",
+            "from": "nested-from",
+            "inherits": "nested-inherits",
+            "instantiation": "nested-instantiation",
+            "setting_id": "nested-setting",
+            "filament_id": "nested-filament"
+        });
+        let index = build_index(
+            vec![child, middle, base],
+            vec![
+                json!({
+                    "type": "process",
+                    "name": "Child",
+                    "from": "User",
+                    "inherits": "Middle",
+                    "instantiation": "true",
+                    "setting_id": "child-setting",
+                    "filament_id": "child-filament",
+                    "speed": 200,
+                    "layers": { "pattern": "lines", "meta": { "type": "child-nested-type" } },
+                    "child_only": true
+                }),
+                json!({
+                    "type": "process",
+                    "name": "Middle",
+                    "from": "User",
+                    "inherits": "Base",
+                    "instantiation": "true",
+                    "setting_id": "middle-setting",
+                    "filament_id": "middle-filament",
+                    "speed": 150,
+                    "layers": { "count": 4, "extra": true },
+                    "custom": "middle"
+                }),
+                json!({
+                    "type": "process",
+                    "name": "Base",
+                    "from": "User",
+                    "inherits": null,
+                    "instantiation": "false",
+                    "setting_id": "base-setting",
+                    "filament_id": "base-filament",
+                    "speed": 100,
+                    "layers": {
+                        "count": 3,
+                        "pattern": "grid",
+                        "meta": nested_meta
+                    },
+                    "custom": "base",
+                    "keep": { "a": 1 }
+                }),
+            ],
+        );
+
+        let values = effective(&index, &child_summary);
+        let object = values.as_object().expect("effective object");
+        for metadata in METADATA_KEYS {
+            assert!(
+                !object.contains_key(metadata),
+                "top-level metadata key must be excluded: {metadata}"
+            );
+        }
+        assert_eq!(
+            values,
+            json!({
+                "speed": 200,
+                "layers": {
+                    "count": 4,
+                    "pattern": "lines",
+                    "extra": true,
+                    "meta": {
+                        "type": "child-nested-type",
+                        "name": "nested-name",
+                        "from": "nested-from",
+                        "inherits": "nested-inherits",
+                        "instantiation": "nested-instantiation",
+                        "setting_id": "nested-setting",
+                        "filament_id": "nested-filament"
+                    }
+                },
+                "custom": "middle",
+                "keep": { "a": 1 },
+                "child_only": true
+            })
+        );
+    }
+
+    #[test]
+    fn effective_values_replace_scalars_nulls_arrays_and_mismatched_types_whole() {
+        let base = entry(PresetOrigin::User, "process/Base", "Base", None);
+        let child = entry(PresetOrigin::User, "process/Child", "Child", Some("Base"));
+        let child_summary = child.summary.clone();
+        let index = build_index(
+            vec![child, base],
+            vec![
+                json!({
+                    "type": "process",
+                    "name": "Child",
+                    "scalar": 2,
+                    "null_override": null,
+                    "array": ["c"],
+                    "empty_array": [],
+                    "object_to_scalar": "now-scalar",
+                    "scalar_to_object": { "new": true },
+                    "object_to_array": [1, 2],
+                    "null_before": "set"
+                }),
+                json!({
+                    "type": "process",
+                    "name": "Base",
+                    "scalar": 1,
+                    "null_override": "inherited",
+                    "null_inherited": null,
+                    "array": ["a", "b"],
+                    "empty_array": [1, 2],
+                    "object_to_scalar": { "x": 1 },
+                    "scalar_to_object": 3,
+                    "object_to_array": { "keep": 1 },
+                    "omitted": "base",
+                    "merged_object": { "count": 1, "untouched": null }
+                }),
+            ],
+        );
+
+        let values = effective(&index, &child_summary);
+        assert_eq!(
+            values,
+            json!({
+                "scalar": 2,
+                "null_override": null,
+                "null_inherited": null,
+                "array": ["c"],
+                "empty_array": [],
+                "object_to_scalar": "now-scalar",
+                "scalar_to_object": { "new": true },
+                "object_to_array": [1, 2],
+                "null_before": "set",
+                "omitted": "base",
+                "merged_object": { "count": 1, "untouched": null }
+            })
+        );
+    }
+
+    #[test]
+    fn failed_validation_yields_no_effective_values() {
+        let broken = entry(
+            PresetOrigin::User,
+            "process/Broken",
+            "Broken",
+            Some("Missing Parent"),
+        );
+        let summary = broken.summary.clone();
+        let index = build_index(
+            vec![broken],
+            vec![json!({
+                "type": "process",
+                "name": "Broken",
+                "inherits": "Missing Parent",
+                "speed": 100
+            })],
+        );
+        assert_eq!(index.effective_values(index_of(&index, &summary)), None);
+
+        let parent = entry(
+            PresetOrigin::User,
+            "process/Invalid Parent",
+            "Invalid Parent",
+            Some("Missing Grandparent"),
+        );
+        let broken_child = entry(
+            PresetOrigin::User,
+            "process/Child",
+            "Child",
+            Some("Invalid Parent"),
+        );
+        let child_summary = broken_child.summary.clone();
+        let index = build_index(
+            vec![broken_child, parent],
+            vec![
+                json!({
+                    "type": "process",
+                    "name": "Child",
+                    "inherits": "Invalid Parent",
+                    "child": true
+                }),
+                json!({
+                    "type": "process",
+                    "name": "Invalid Parent",
+                    "inherits": "Missing Grandparent",
+                    "parent": true
+                }),
+            ],
+        );
+        assert_eq!(
+            index.effective_values(index_of(&index, &child_summary)),
+            None
+        );
+    }
+
+    #[test]
+    fn parent_lookup_uses_only_same_kind_links_and_rejects_ambiguity() {
+        let mut machine_parent = entry(PresetOrigin::User, "machine/Shared", "Shared", None);
+        machine_parent.summary.kind = PresetKind::Machine;
+        let cross_kind_child = entry(PresetOrigin::User, "process/Child", "Child", Some("Shared"));
+        let cross_kind_summary = cross_kind_child.summary.clone();
+        let index = build_index(
+            vec![cross_kind_child, machine_parent],
+            vec![
+                json!({
+                    "type": "process",
+                    "name": "Child",
+                    "inherits": "Shared",
+                    "speed": 100
+                }),
+                json!({
+                    "type": "machine",
+                    "name": "Shared",
+                    "from": "User"
+                }),
+            ],
+        );
+        assert_eq!(
+            index.effective_values(index_of(&index, &cross_kind_summary)),
+            None
+        );
+
+        let first = entry(PresetOrigin::Bundled, "process/Shared One", "Shared", None);
+        let second = entry(PresetOrigin::User, "process/Shared Two", "Shared", None);
+        let ambiguous_child = entry(
+            PresetOrigin::User,
+            "process/Ambiguous",
+            "Ambiguous",
+            Some("Shared"),
+        );
+        let ambiguous_summary = ambiguous_child.summary.clone();
+        let index = build_index(
+            vec![ambiguous_child, first, second],
+            vec![
+                json!({
+                    "type": "process",
+                    "name": "Ambiguous",
+                    "inherits": "Shared",
+                    "speed": 100
+                }),
+                json!({ "type": "process", "name": "Shared", "speed": 10 }),
+                json!({ "type": "process", "name": "Shared", "speed": 20 }),
+            ],
+        );
+        assert_eq!(
+            index.effective_values(index_of(&index, &ambiguous_summary)),
+            None
+        );
     }
 
     #[test]
     fn shared_base_resolution_resolves_multiple_children() {
-        let mut entries = vec![
+        let entries = vec![
             entry(PresetOrigin::Bundled, "base", "Base", None),
             entry(PresetOrigin::Bundled, "first", "First", Some("Base")),
             entry(PresetOrigin::User, "second", "Second", Some("Base")),
         ];
+        let mut records: Vec<PresetRecord> = entries
+            .into_iter()
+            .map(|entry| PresetRecord {
+                summary: entry.summary,
+                inherits: entry.inherits,
+                selectable: entry.selectable,
+                resolution: Resolution::Pending,
+                parent: None,
+                values: None,
+            })
+            .collect();
         let mut diagnostics = Vec::new();
 
-        resolve_entries(&mut entries, &mut diagnostics);
+        resolve_records(&mut records, &mut diagnostics);
 
         assert!(diagnostics.is_empty());
-        assert!(entries.iter().all(|entry| entry.resolved));
+        assert!(
+            records
+                .iter()
+                .all(|record| matches!(record.resolution, Resolution::Resolved))
+        );
     }
 
     #[test]
@@ -907,5 +1524,274 @@ mod tests {
         )
         .expect("safe parent reference");
         assert_eq!(parsed.inherits.as_deref(), Some("Shared Base @Q2"));
+    }
+
+    #[test]
+    fn effective_values_follow_validated_links_after_entry_sort() {
+        let dir = TempRoot::new("sort");
+        let first_root = dir.path.join("orca-user-one");
+        let second_root = dir.path.join("orca-user-two");
+        write_preset(
+            &first_root,
+            "process/Z Base.json",
+            &json!({
+                "type": "process",
+                "name": "Z Base",
+                "from": "User",
+                "instantiation": "false",
+                "speed": 100,
+                "layers": { "count": 1, "base": true }
+            }),
+        );
+        write_preset(
+            &first_root,
+            "process/B Child.json",
+            &json!({
+                "type": "process",
+                "name": "B Child",
+                "from": "User",
+                "inherits": "Z Base",
+                "speed": 200
+            }),
+        );
+        write_preset(
+            &second_root,
+            "process/A Child.json",
+            &json!({
+                "type": "process",
+                "name": "A Child",
+                "from": "User",
+                "inherits": "Z Base",
+                "layers": { "pattern": "lines" }
+            }),
+        );
+        let roots = [
+            ProfileRoot {
+                slicer: Slicer::OrcaSlicer,
+                origin: PresetOrigin::User,
+                path: first_root,
+            },
+            ProfileRoot {
+                slicer: Slicer::OrcaSlicer,
+                origin: PresetOrigin::User,
+                path: second_root,
+            },
+        ];
+
+        let index = PresetIndex::build_with_values(Slicer::OrcaSlicer, &roots);
+        assert!(index.diagnostics.is_empty(), "{:?}", index.diagnostics);
+        let ids: Vec<&str> = index
+            .entries
+            .iter()
+            .map(|entry| entry.summary.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["process/A Child", "process/B Child", "process/Z Base"]
+        );
+
+        let a_summary = index.entries[0].summary.clone();
+        assert_eq!(
+            index.effective_values(index_of(&index, &a_summary)),
+            Some(json!({
+                "speed": 100,
+                "layers": { "count": 1, "base": true, "pattern": "lines" }
+            }))
+        );
+        let b_summary = index.entries[1].summary.clone();
+        assert_eq!(
+            index.effective_values(index_of(&index, &b_summary)),
+            Some(json!({
+                "speed": 200,
+                "layers": { "count": 1, "base": true }
+            }))
+        );
+    }
+
+    #[test]
+    fn build_without_retention_keeps_objects_empty_and_yields_no_values() {
+        let dir = TempRoot::new("retention");
+        let root = dir.path.join("orca-user");
+        write_preset(
+            &root,
+            "process/Base.json",
+            &json!({
+                "type": "process",
+                "name": "Base",
+                "from": "User",
+                "instantiation": "false",
+                "speed": 100,
+                "keep": "base"
+            }),
+        );
+        write_preset(
+            &root,
+            "process/Child.json",
+            &json!({
+                "type": "process",
+                "name": "Child",
+                "from": "User",
+                "inherits": "Base",
+                "speed": 200
+            }),
+        );
+        let roots = [ProfileRoot {
+            slicer: Slicer::OrcaSlicer,
+            origin: PresetOrigin::User,
+            path: root,
+        }];
+
+        let plain = PresetIndex::build(Slicer::OrcaSlicer, &roots);
+        assert!(plain.records.iter().all(|record| record.values.is_none()));
+        assert_eq!(plain.entries.len(), 2);
+        let child_summary = plain
+            .entries
+            .iter()
+            .find(|entry| entry.summary.name == "Child")
+            .expect("child entry")
+            .summary
+            .clone();
+        assert_eq!(
+            plain.effective_values(index_of(&plain, &child_summary)),
+            None
+        );
+
+        let retained = PresetIndex::build_with_values(Slicer::OrcaSlicer, &roots);
+        assert!(
+            retained
+                .records
+                .iter()
+                .all(|record| record.values.is_some())
+        );
+        assert_eq!(retained.entries, plain.entries);
+        assert_eq!(retained.diagnostics, plain.diagnostics);
+        assert_eq!(retained.summaries(), plain.summaries());
+        assert_eq!(
+            retained.effective_values(index_of(&retained, &child_summary)),
+            Some(json!({ "speed": 200, "keep": "base" }))
+        );
+    }
+
+    #[test]
+    fn build_and_build_with_values_differ_by_retained_values() {
+        let dir = TempRoot::new("equality");
+        let root = dir.path.join("orca-user");
+        write_preset(
+            &root,
+            "process/Base.json",
+            &json!({
+                "type": "process",
+                "name": "Base",
+                "from": "User",
+                "instantiation": "false",
+                "speed": 100
+            }),
+        );
+        write_preset(
+            &root,
+            "process/Child.json",
+            &json!({
+                "type": "process",
+                "name": "Child",
+                "from": "User",
+                "inherits": "Base",
+                "speed": 200
+            }),
+        );
+        let roots = [ProfileRoot {
+            slicer: Slicer::OrcaSlicer,
+            origin: PresetOrigin::User,
+            path: root,
+        }];
+
+        fn assert_eq_trait<T: Eq>(_: &T) {}
+
+        let plain = PresetIndex::build(Slicer::OrcaSlicer, &roots);
+        let retained = PresetIndex::build_with_values(Slicer::OrcaSlicer, &roots);
+        assert_eq_trait(&plain);
+        assert_eq_trait(&retained);
+        assert_ne!(plain, retained);
+        assert_ne!(retained, plain);
+        assert_eq!(plain.entries, retained.entries);
+        assert_eq!(plain.diagnostics, retained.diagnostics);
+        assert_eq!(plain.candidates, retained.candidates);
+        let child = retained
+            .candidates
+            .iter()
+            .find(|candidate| candidate.summary.name == "Child")
+            .expect("child candidate");
+        assert_eq!(plain.effective_values(child.record_index), None);
+        assert_eq!(
+            retained.effective_values(child.record_index),
+            Some(json!({ "speed": 200 }))
+        );
+    }
+
+    #[test]
+    fn retained_candidates_link_to_records_after_sort_remap() {
+        let dir = TempRoot::new("candidate-links");
+        let first_root = dir.path.join("orca-user-one");
+        let second_root = dir.path.join("orca-user-two");
+        write_preset(
+            &first_root,
+            "process/Z Base.json",
+            &json!({
+                "type": "process",
+                "name": "Z Base",
+                "from": "User",
+                "instantiation": "false",
+                "speed": 100
+            }),
+        );
+        write_preset(
+            &first_root,
+            "process/B Child.json",
+            &json!({
+                "type": "process",
+                "name": "B Child",
+                "from": "User",
+                "inherits": "Z Base",
+                "speed": 200
+            }),
+        );
+        write_preset(
+            &second_root,
+            "process/A Child.json",
+            &json!({
+                "type": "process",
+                "name": "A Child",
+                "from": "User",
+                "inherits": "Z Base",
+                "layers": { "pattern": "lines" }
+            }),
+        );
+        let roots = [
+            ProfileRoot {
+                slicer: Slicer::OrcaSlicer,
+                origin: PresetOrigin::User,
+                path: first_root,
+            },
+            ProfileRoot {
+                slicer: Slicer::OrcaSlicer,
+                origin: PresetOrigin::User,
+                path: second_root,
+            },
+        ];
+
+        let index = PresetIndex::build_with_values(Slicer::OrcaSlicer, &roots);
+        let candidate = index
+            .candidates
+            .iter()
+            .find(|candidate| candidate.summary.id == "process/A Child")
+            .expect("retained candidate");
+        let record_index = candidate.record_index;
+        assert_eq!(index.records[record_index].summary.id, "process/A Child");
+        assert_eq!(
+            index.effective_values(record_index),
+            Some(json!({
+                "speed": 100,
+                "layers": { "pattern": "lines" }
+            }))
+        );
     }
 }

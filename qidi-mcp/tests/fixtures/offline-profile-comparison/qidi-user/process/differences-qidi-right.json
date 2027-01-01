@@ -1,0 +1,16 @@
+{
+  "type": "process",
+  "name": "Differences QIDI Right",
+  "from": "SENTINEL_FROM_DIFFERENCES_QIDI_RIGHT",
+  "setting_id": "SENTINEL_SETTING_DIFFERENCES_QIDI_RIGHT",
+  "filament_id": "SENTINEL_FILAMENT_DIFFERENCES_QIDI_RIGHT",
+  "instantiation": "true",
+  "layer_height": 0.28,
+  "wall_loops": 3,
+  "infill": {
+    "density": 20,
+    "pattern": "lines"
+  },
+  "features": ["b", "a"],
+  "brim_width": null
+}

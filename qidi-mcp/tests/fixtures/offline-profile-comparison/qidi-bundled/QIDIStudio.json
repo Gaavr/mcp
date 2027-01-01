@@ -1,0 +1,17 @@
+{
+  "name": "QIDIStudio",
+  "process_list": [
+    {
+      "name": "Cross Slicer Same Name Process",
+      "sub_path": "process/cross-slicer-same-name-process-qidi.json"
+    },
+    {
+      "name": "Ambiguous Duplicate QIDI",
+      "sub_path": "process/ambiguous-duplicate-id-qidi.json"
+    },
+    {
+      "name": "Ambiguous Duplicate QIDI",
+      "sub_path": "process/ambiguous-duplicate-id-qidi.json"
+    }
+  ]
+}

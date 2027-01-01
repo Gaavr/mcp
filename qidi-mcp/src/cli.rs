@@ -1,11 +1,16 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::comparison::handle_comparison;
 use crate::mcp::serve_stdio;
-use crate::model::{Error, PresetKind, PresetOrigin, PrinterStatus, ProfileList, Slicer};
-use crate::services::Services;
+use crate::model::{
+    ComparisonRequest, ComparisonResult, DifferenceSide, DifferenceState, Error, PresetKind,
+    PresetOrigin, PrinterStatus, ProfileList, ProfileSelector, Slicer,
+};
+use crate::services::{Composition, PrinterCollaborators, Services};
 
 const DEFAULT_CONFIG_PATH: &str = "qidic.toml";
 
@@ -63,6 +68,8 @@ struct ProfilesArgs {
 enum ProfilesCommand {
     /// List selectable local profiles for both supported slicers.
     List(ProfileListArgs),
+    /// Compare two explicitly selected local presets offline.
+    Compare(ProfileCompareArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -80,10 +87,114 @@ struct ProfileListArgs {
     json: bool,
 }
 
+#[derive(Debug, clap::Args)]
+struct ProfileCompareArgs {
+    /// Path to the local TOML configuration file.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
+    /// Shortcut for `--format json`.
+    #[arg(long)]
+    json: bool,
+
+    /// Slicer of the left preset.
+    #[arg(long, value_enum, value_name = "SLICER")]
+    left_slicer: CliSlicer,
+
+    /// Preset kind of the left preset.
+    #[arg(long, value_enum, value_name = "KIND")]
+    left_kind: CliPresetKind,
+
+    /// Optional origin of the left preset.
+    #[arg(long, value_enum, value_name = "ORIGIN")]
+    left_origin: Option<CliPresetOrigin>,
+
+    /// Relative identity of the left preset.
+    #[arg(long, value_name = "ID")]
+    left_id: String,
+
+    /// Slicer of the right preset.
+    #[arg(long, value_enum, value_name = "SLICER")]
+    right_slicer: CliSlicer,
+
+    /// Preset kind of the right preset.
+    #[arg(long, value_enum, value_name = "KIND")]
+    right_kind: CliPresetKind,
+
+    /// Optional origin of the right preset.
+    #[arg(long, value_enum, value_name = "ORIGIN")]
+    right_origin: Option<CliPresetOrigin>,
+
+    /// Relative identity of the right preset.
+    #[arg(long, value_name = "ID")]
+    right_id: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum OutputFormat {
+enum CliSlicer {
+    #[value(name = "qidi_studio", alias = "qidi-studio")]
+    QidiStudio,
+    #[value(name = "orca_slicer", alias = "orca-slicer")]
+    OrcaSlicer,
+}
+
+impl CliSlicer {
+    fn model(self) -> Slicer {
+        match self {
+            Self::QidiStudio => Slicer::QidiStudio,
+            Self::OrcaSlicer => Slicer::OrcaSlicer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliPresetKind {
+    Machine,
+    Process,
+    Filament,
+}
+
+impl CliPresetKind {
+    fn model(self) -> PresetKind {
+        match self {
+            Self::Machine => PresetKind::Machine,
+            Self::Process => PresetKind::Process,
+            Self::Filament => PresetKind::Filament,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliPresetOrigin {
+    Bundled,
+    User,
+}
+
+impl CliPresetOrigin {
+    fn model(self) -> PresetOrigin {
+        match self {
+            Self::Bundled => PresetOrigin::Bundled,
+            Self::User => PresetOrigin::User,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
     Text,
     Json,
+}
+
+/// Protocol input for the in-process `qidic profiles compare` entry point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfilesCompareInput {
+    pub config_path: PathBuf,
+    pub request: ComparisonRequest,
+    pub format: OutputFormat,
 }
 
 /// Run the parsed command-line interface.
@@ -93,6 +204,7 @@ pub fn run() -> ExitCode {
         Some(Command::Status(args)) => run_status(args),
         Some(Command::Profiles(args)) => match args.command {
             ProfilesCommand::List(args) => run_profiles_list(args),
+            ProfilesCommand::Compare(args) => run_profiles_compare(args),
         },
         Some(Command::Serve(args)) => run_serve(args),
         None => ExitCode::SUCCESS,
@@ -181,6 +293,46 @@ fn run_profiles_list(args: ProfileListArgs) -> ExitCode {
 
 fn profiles_output(args: &ProfileListArgs) -> Result<ProfileList, Error> {
     Services::local(config_path(args.config.clone())).profiles_list()
+}
+
+fn run_profiles_compare(args: ProfileCompareArgs) -> ExitCode {
+    let input = profiles_compare_input(args);
+    profiles_compare_process(&input)
+}
+
+fn profiles_compare_input(args: ProfileCompareArgs) -> ProfilesCompareInput {
+    ProfilesCompareInput {
+        config_path: config_path(args.config),
+        request: ComparisonRequest {
+            left: compare_selector(
+                args.left_slicer,
+                args.left_kind,
+                args.left_origin,
+                args.left_id,
+            ),
+            right: compare_selector(
+                args.right_slicer,
+                args.right_kind,
+                args.right_origin,
+                args.right_id,
+            ),
+        },
+        format: output_format(args.format, args.json),
+    }
+}
+
+fn compare_selector(
+    slicer: CliSlicer,
+    kind: CliPresetKind,
+    origin: Option<CliPresetOrigin>,
+    id: String,
+) -> ProfileSelector {
+    ProfileSelector {
+        slicer: slicer.model(),
+        kind: kind.model(),
+        origin: origin.map(CliPresetOrigin::model),
+        id,
+    }
 }
 
 fn config_path(configured: Option<PathBuf>) -> PathBuf {
@@ -287,5 +439,186 @@ fn format_number(value: f64) -> String {
         "0".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+/// In-process CLI entry point for `qidic profiles compare`.
+///
+/// Accepts the protocol input and separate output writers instead of reading
+/// process arguments or standard streams. The composition seam is used from
+/// the configuration path with the supplied collaborators.
+pub fn profiles_compare_entry(
+    input: &ProfilesCompareInput,
+    collaborators: PrinterCollaborators,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let composition = Composition::with_collaborators(input.config_path.clone(), collaborators);
+    let service = composition.comparison_service();
+    match handle_comparison(&service, &input.request) {
+        Ok(result) => {
+            let rendered = match input.format {
+                OutputFormat::Text => render_comparison_text(&result),
+                OutputFormat::Json => match serde_json::to_string_pretty(&result) {
+                    Ok(json) => json,
+                    Err(_) => {
+                        let _ = writeln!(
+                            stderr,
+                            "Error [internal]: could not serialize profile comparison"
+                        );
+                        return ExitCode::from(1);
+                    }
+                },
+            };
+            if writeln!(stdout, "{rendered}")
+                .and_then(|_| stdout.flush())
+                .is_err()
+            {
+                let _ = writeln!(
+                    stderr,
+                    "Error [internal]: could not write comparison output"
+                );
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let _ = writeln!(stderr, "Error [{}]: {error}", error.kind());
+            let _ = stderr.flush();
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Production wrapper for the CLI comparison entry point.
+///
+/// Passes process standard streams and production printer collaborators.
+pub fn profiles_compare_process(input: &ProfilesCompareInput) -> ExitCode {
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut stdout = stdout.lock();
+    let mut stderr = stderr.lock();
+    profiles_compare_entry(
+        input,
+        PrinterCollaborators::production(),
+        &mut stdout,
+        &mut stderr,
+    )
+}
+
+fn render_comparison_text(result: &ComparisonResult) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Left: {} {} {}: {} [{}]",
+        slicer_label(result.left.slicer),
+        preset_kind_label(result.left.kind),
+        origin_label(result.left.origin),
+        result.left.name,
+        result.left.id
+    ));
+    lines.push(format!(
+        "Right: {} {} {}: {} [{}]",
+        slicer_label(result.right.slicer),
+        preset_kind_label(result.right.kind),
+        origin_label(result.right.origin),
+        result.right.name,
+        result.right.id
+    ));
+    lines.push(format!("Differences: {}", result.summary.difference_count));
+    for difference in &result.differences {
+        let path = if difference.path.is_empty() {
+            "(root)".to_string()
+        } else {
+            difference.path.join(".")
+        };
+        lines.push(format!(
+            "{path}: {} -> {}",
+            render_difference_side(&difference.left),
+            render_difference_side(&difference.right)
+        ));
+    }
+    for diagnostic in &result.diagnostics {
+        lines.push(format!(
+            "Diagnostic ({} {} {} {}): {}",
+            slicer_label(diagnostic.slicer),
+            preset_kind_label(diagnostic.kind),
+            origin_label(diagnostic.origin),
+            diagnostic.id,
+            diagnostic.message
+        ));
+    }
+    lines.join("\n")
+}
+
+fn render_difference_side(side: &DifferenceSide) -> String {
+    match side.state {
+        DifferenceState::Missing => "<missing>".to_string(),
+        DifferenceState::Null => "null".to_string(),
+        DifferenceState::EmptyString => "\"\"".to_string(),
+        DifferenceState::EmptyArray => "[]".to_string(),
+        DifferenceState::Value => serde_json::to_string(&side.value)
+            .unwrap_or_else(|_| "<serialization-failed>".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_comparison_text;
+    use crate::model::{
+        ComparisonDiagnostic, ComparisonResult, ComparisonSummary, DifferenceEntry, DifferenceSide,
+        DifferenceState, PresetKind, PresetOrigin, PresetReference, Slicer,
+    };
+
+    #[test]
+    fn comparison_text_places_diagnostic_lines_after_differences() {
+        let result = ComparisonResult {
+            left: PresetReference {
+                slicer: Slicer::QidiStudio,
+                kind: PresetKind::Process,
+                origin: PresetOrigin::User,
+                id: "process/example-left".to_string(),
+                name: "Example Left".to_string(),
+                slicer_version: None,
+            },
+            right: PresetReference {
+                slicer: Slicer::OrcaSlicer,
+                kind: PresetKind::Process,
+                origin: PresetOrigin::User,
+                id: "process/example-right".to_string(),
+                name: "Example Right".to_string(),
+                slicer_version: None,
+            },
+            differences: vec![DifferenceEntry {
+                path: vec!["layer_height".to_string()],
+                left: DifferenceSide {
+                    state: DifferenceState::Value,
+                    value: serde_json::json!(0.2),
+                },
+                right: DifferenceSide {
+                    state: DifferenceState::Value,
+                    value: serde_json::json!(0.28),
+                },
+            }],
+            summary: ComparisonSummary {
+                difference_count: 1,
+            },
+            diagnostics: vec![ComparisonDiagnostic {
+                slicer: Slicer::QidiStudio,
+                origin: PresetOrigin::User,
+                kind: PresetKind::Process,
+                id: "process/example-left".to_string(),
+                message: "synthetic diagnostic".to_string(),
+            }],
+        };
+
+        let rendered = render_comparison_text(&result);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines[2], "Differences: 1");
+        assert_eq!(lines[3], "layer_height: 0.2 -> 0.28");
+        assert_eq!(
+            lines[4],
+            "Diagnostic (QIDI Studio process user process/example-left): synthetic diagnostic"
+        );
+        assert_eq!(lines.len(), 5);
     }
 }

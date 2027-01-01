@@ -1166,3 +1166,27 @@ fn unsafe_parent_references_are_rejected_without_leaking_values() {
             && !entry.message.contains("https://")
     }));
 }
+
+#[test]
+fn orca_index_satisfies_eq_and_compares_logically() {
+    fn assert_eq_trait<T: Eq>() {}
+    assert_eq_trait::<OrcaIndex>();
+
+    let dir = TempDir::new();
+    let user = dir.path().join("orca-user");
+    write_preset(
+        &user,
+        "process/Base.json",
+        json!({
+            "type": "process",
+            "name": "Base",
+            "from": "User",
+            "instantiation": "false",
+            "speed": 100
+        }),
+    );
+    let roots = [orca_root(PresetOrigin::User, user)];
+    let first = OrcaIndex::build(&roots);
+    let second = OrcaIndex::build(&roots);
+    assert_eq!(first, second);
+}

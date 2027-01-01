@@ -1,0 +1,14 @@
+{
+  "type": "process",
+  "name": "Identical Effective Orca Base B",
+  "from": "SENTINEL_FROM_IDENTICAL_ORCA_BASE_B",
+  "setting_id": "SENTINEL_SETTING_IDENTICAL_ORCA_BASE_B",
+  "filament_id": "SENTINEL_FILAMENT_IDENTICAL_ORCA_BASE_B",
+  "instantiation": "false",
+  "speed": 210,
+  "retraction": {
+    "enabled": true,
+    "length": 1.2
+  },
+  "overridden": "raw-parent-orca-b"
+}

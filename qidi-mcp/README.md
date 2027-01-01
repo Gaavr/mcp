@@ -66,14 +66,35 @@ qidic status --json --config config.toml
 qidic profiles list --config config.toml
 qidic profiles list --json --config config.toml
 
+# Offline comparison of two explicitly selected local presets.
+qidic profiles compare --config config.toml \
+  --left-slicer qidi_studio --left-kind process --left-origin user \
+  --left-id process/synthetic-left \
+  --right-slicer orca_slicer --right-kind process --right-origin user \
+  --right-id process/synthetic-right
+
 # MCP server over stdio (stdout carries protocol messages only).
 qidic serve --config config.toml
 ```
 
 Both output flags accept `--format text|json`; `--json` is a shortcut for
-`--format json`. Errors are written to stderr and exit with status 1. Profile
-diagnostics are written to stderr in text mode and included in the JSON
-listing.
+`--format json`. Errors are written to stderr and exit with a nonzero status.
+`profiles list` writes diagnostics to stderr in text mode and includes them in
+the JSON listing's `diagnostics` array. `profiles compare` renders text
+diagnostics in the same stdout text block after the differences and includes
+them in the comparison JSON object's `diagnostics` field.
+
+## Offline profile comparison
+
+`qidic profiles compare` and the MCP tool `profiles_compare` compare two
+explicitly selected local presets offline without a printer, network access,
+slicer executable or file writes, selecting each side with `--left-*` and
+`--right-*` flags such as `--left-slicer` and `--left-origin` or with `left` and
+`right` selector objects over MCP. See
+[profile comparison](docs/profile-comparison.md) for selector syntax,
+effective-value semantics, output fields, privacy guarantees and exit behavior;
+a completed comparison, including one with differences, exits 0 and failures
+exit 1.
 
 ## Smoke test from a clean checkout
 
@@ -102,6 +123,7 @@ client at its absolute path and an absolute configuration file path.
 
 - [CLI specification](openspec/specs/cli/spec.md)
 - [Local configuration](docs/configuration.md)
+- [Offline profile comparison](docs/profile-comparison.md)
 - [MCP client setup for Codex and OpenCode](docs/clients.md)
 - [Profile roots](docs/profile-roots.md)
 - [Implementation research](docs/research.md)

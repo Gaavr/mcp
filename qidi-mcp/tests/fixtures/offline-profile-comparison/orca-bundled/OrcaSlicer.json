@@ -1,0 +1,13 @@
+{
+  "name": "OrcaSlicer",
+  "process_list": [
+    {
+      "name": "Ambiguous Duplicate Orca",
+      "sub_path": "process/ambiguous-duplicate-id-orca.json"
+    },
+    {
+      "name": "Ambiguous Duplicate Orca",
+      "sub_path": "process/ambiguous-duplicate-id-orca.json"
+    }
+  ]
+}

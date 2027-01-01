@@ -1,0 +1,10 @@
+{
+  "type": "process",
+  "name": "Ambiguous Duplicate Orca",
+  "from": "SENTINEL_FROM_AMBIGUOUS_DUPLICATE_ORCA",
+  "setting_id": "SENTINEL_SETTING_AMBIGUOUS_DUPLICATE_ORCA",
+  "filament_id": "SENTINEL_FILAMENT_AMBIGUOUS_DUPLICATE_ORCA",
+  "instantiation": "true",
+  "speed": 230,
+  "wall_loops": 4
+}

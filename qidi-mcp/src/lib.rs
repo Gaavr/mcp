@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod comparison;
 pub mod config;
 mod index;
 pub mod mcp;

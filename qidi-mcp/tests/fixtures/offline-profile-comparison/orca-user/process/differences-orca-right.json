@@ -1,0 +1,16 @@
+{
+  "type": "process",
+  "name": "Differences Orca Right",
+  "from": "SENTINEL_FROM_DIFFERENCES_ORCA_RIGHT",
+  "setting_id": "SENTINEL_SETTING_DIFFERENCES_ORCA_RIGHT",
+  "filament_id": "SENTINEL_FILAMENT_DIFFERENCES_ORCA_RIGHT",
+  "instantiation": "true",
+  "speed": 180,
+  "layer_height": 0.16,
+  "gcode": {
+    "flavor": "klipper",
+    "arcs": false
+  },
+  "tags": ["y", "x"],
+  "extra": "orca-right"
+}

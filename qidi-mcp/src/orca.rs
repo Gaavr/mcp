@@ -53,4 +53,9 @@ impl OrcaIndex {
     pub fn summaries(&self) -> Vec<PresetSummary> {
         self.inner.summaries()
     }
+
+    /// Every parsed preset candidate, including duplicate identities.
+    pub(crate) fn selector_candidates(&self) -> &[crate::index::SelectorCandidate] {
+        self.inner.selector_candidates()
+    }
 }

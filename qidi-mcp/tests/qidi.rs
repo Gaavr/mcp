@@ -859,3 +859,27 @@ fn unsafe_parent_references_are_rejected_without_leaking_values() {
             && !entry.message.contains("https://")
     }));
 }
+
+#[test]
+fn qidi_index_satisfies_eq_and_compares_logically() {
+    fn assert_eq_trait<T: Eq>() {}
+    assert_eq_trait::<QidiIndex>();
+
+    let dir = TempDir::new();
+    let user = dir.path().join("qidi-user");
+    write_preset(
+        &user,
+        "machine/Base.json",
+        json!({
+            "type": "machine",
+            "name": "Base",
+            "from": "User",
+            "instantiation": "false",
+            "speed": 100
+        }),
+    );
+    let roots = [qidi_root(PresetOrigin::User, user)];
+    let first = QidiIndex::build(&roots);
+    let second = QidiIndex::build(&roots);
+    assert_eq!(first, second);
+}

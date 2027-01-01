@@ -6,12 +6,157 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use qidi_mcp::model::Readiness;
+use qidi_mcp::config::PrinterConfig;
+use qidi_mcp::model::{Error, PrinterStatus, Readiness};
+use qidi_mcp::services::{
+    PrinterClient, PrinterClientFactory, PrinterCollaborators, PrinterStatusObserver,
+};
+
+/// Grace window before asserting that no asynchronous side effect occurred.
+///
+/// Negative assertions poll for this whole window instead of sleeping once and
+/// reading state, so a side effect scheduled shortly after an operation returns
+/// is still observed.
+pub const SETTLE_GRACE: Duration = Duration::from_millis(250);
+
+/// Poll until the grace deadline and fail immediately if `violation` reports
+/// a prohibited side effect at any poll, including the final check at the
+/// deadline.
+pub fn assert_no_side_effects<F>(context: &str, mut violation: F)
+where
+    F: FnMut() -> Option<String>,
+{
+    let deadline = Instant::now() + SETTLE_GRACE;
+    loop {
+        if let Some(violation) = violation() {
+            panic!("{context}: {violation}");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(5)));
+    }
+}
+
+struct RecordingFactory {
+    created: Arc<AtomicUsize>,
+    status_calls: Arc<AtomicUsize>,
+}
+
+impl PrinterClientFactory for RecordingFactory {
+    fn create(&self, _config: &PrinterConfig) -> Result<Arc<dyn PrinterClient>, Error> {
+        self.created.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(RecordingPrinterClient {
+            status_calls: Arc::clone(&self.status_calls),
+        }))
+    }
+}
+
+struct RecordingPrinterClient {
+    status_calls: Arc<AtomicUsize>,
+}
+
+impl PrinterClient for RecordingPrinterClient {
+    fn status(&self) -> Result<PrinterStatus, Error> {
+        self.status_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(PrinterStatus {
+            readiness: Readiness::Ready,
+            progress: Some(0.0),
+            nozzle_temperature: Some(210.0),
+            bed_temperature: Some(60.0),
+            chamber_temperature: None,
+        })
+    }
+}
+
+struct RecordingObserver {
+    observed: Arc<AtomicUsize>,
+}
+
+impl PrinterStatusObserver for RecordingObserver {
+    fn observe(&self, _result: &Result<PrinterStatus, Error>) {
+        self.observed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Recording printer-client factory and status observer shared by test binaries.
+pub struct RecordingCollaborators {
+    created: Arc<AtomicUsize>,
+    status_calls: Arc<AtomicUsize>,
+    observed: Arc<AtomicUsize>,
+}
+
+impl RecordingCollaborators {
+    pub fn install() -> (PrinterCollaborators, Self) {
+        let created = Arc::new(AtomicUsize::new(0));
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let collaborators = PrinterCollaborators::new(
+            RecordingFactory {
+                created: Arc::clone(&created),
+                status_calls: Arc::clone(&status_calls),
+            },
+            RecordingObserver {
+                observed: Arc::clone(&observed),
+            },
+        );
+        (
+            collaborators,
+            Self {
+                created,
+                status_calls,
+                observed,
+            },
+        )
+    }
+
+    pub fn created(&self) -> usize {
+        self.created.load(Ordering::SeqCst)
+    }
+
+    pub fn status_calls(&self) -> usize {
+        self.status_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn observed(&self) -> usize {
+        self.observed.load(Ordering::SeqCst)
+    }
+
+    /// Report a prohibited printer collaborator call without polling.
+    pub fn violation(&self) -> Option<String> {
+        let created = self.created();
+        if created != 0 {
+            return Some(format!(
+                "printer client factory was called {created} time(s)"
+            ));
+        }
+        let status_calls = self.status_calls();
+        if status_calls != 0 {
+            return Some(format!(
+                "printer status was requested {status_calls} time(s)"
+            ));
+        }
+        let observed = self.observed();
+        if observed != 0 {
+            return Some(format!(
+                "printer status observer was notified {observed} time(s)"
+            ));
+        }
+        None
+    }
+
+    /// Poll for the settle grace, then assert no printer collaborator was
+    /// called.
+    pub fn assert_silent(&self, context: &str) {
+        assert_no_side_effects(context, || self.violation());
+    }
+}
 
 /// Klipper states exposed by the mock server fixtures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,5 +675,33 @@ impl TempConfig {
 impl Drop for TempConfig {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Temporary test directory removed on drop, named per test binary and label.
+pub struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    pub fn new(prefix: &str, label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "qidi-mcp-{prefix}-{label}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temporary test directory");
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
     }
 }

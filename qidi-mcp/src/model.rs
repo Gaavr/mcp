@@ -3,6 +3,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Printer readiness reported independently from measurements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,109 @@ pub struct ProfileDiagnostic {
 pub struct ProfileList {
     pub presets: Vec<PresetSummary>,
     pub diagnostics: Vec<ProfileDiagnostic>,
+}
+
+/// Explicit selector for one side of an offline profile comparison.
+///
+/// A selector without an origin matches presets of either origin; an explicit
+/// origin restricts matching to that origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileSelector {
+    pub slicer: Slicer,
+    pub kind: PresetKind,
+    #[serde(default)]
+    pub origin: Option<PresetOrigin>,
+    pub id: String,
+}
+
+/// Typed request for comparing two explicitly selected presets.
+///
+/// The request carries only selectors. Profile roots and other locations come
+/// from the local configuration file, never from protocol input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonRequest {
+    pub left: ProfileSelector,
+    pub right: ProfileSelector,
+}
+
+/// Display reference for a selected preset in a comparison result.
+///
+/// The identity is relative to the profile root and never contains an
+/// absolute path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetReference {
+    pub slicer: Slicer,
+    pub kind: PresetKind,
+    pub origin: PresetOrigin,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub slicer_version: Option<String>,
+}
+
+/// State of one side of a changed key.
+///
+/// Missing keys, null values and empty strings or arrays remain distinct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DifferenceState {
+    Missing,
+    Null,
+    EmptyString,
+    EmptyArray,
+    Value,
+}
+
+/// One side of a changed key.
+///
+/// `value` carries the JSON value when `state` is `value` and is `null`
+/// otherwise.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DifferenceSide {
+    pub state: DifferenceState,
+    #[serde(default)]
+    pub value: Value,
+}
+
+/// One changed key with its path and both typed sides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DifferenceEntry {
+    pub path: Vec<String>,
+    pub left: DifferenceSide,
+    pub right: DifferenceSide,
+}
+
+/// Counts for a completed comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComparisonSummary {
+    pub difference_count: usize,
+}
+
+/// Diagnostic emitted by a profile comparison.
+///
+/// Diagnostics identify presets by relative identity and display metadata and
+/// never contain absolute paths or raw profile contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComparisonDiagnostic {
+    pub slicer: Slicer,
+    pub origin: PresetOrigin,
+    pub kind: PresetKind,
+    pub id: String,
+    pub message: String,
+}
+
+/// Result of comparing two resolved local presets.
+///
+/// Unchanged values and raw configurations are omitted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComparisonResult {
+    pub left: PresetReference,
+    pub right: PresetReference,
+    pub differences: Vec<DifferenceEntry>,
+    pub summary: ComparisonSummary,
+    pub diagnostics: Vec<ComparisonDiagnostic>,
 }
 
 /// Typed error model shared by services and transports.
