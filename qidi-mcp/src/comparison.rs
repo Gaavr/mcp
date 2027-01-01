@@ -8,7 +8,13 @@ use std::collections::BTreeSet;
 
 use serde_json::{Number, Value};
 
-use crate::model::{DifferenceEntry, DifferenceSide, DifferenceState};
+use crate::config::{ConfigFile, ProfileConfig};
+use crate::model::{
+    ComparisonRequest, ComparisonResult, ComparisonSummary, DifferenceEntry, DifferenceSide,
+    DifferenceState, Error, PresetKind, PresetReference, PresetSummary, ProfileSelector, Slicer,
+};
+use crate::profiles::{EffectivePreset, resolve_effective_preset};
+use crate::roots::RootEnvironment;
 
 /// Compare two effective preset value trees.
 ///
@@ -149,5 +155,145 @@ fn float_equals_integer(float: f64, integer: i128) -> bool {
         };
         (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&float)
             && float as i64 == integer
+    }
+}
+
+/// Compare one pair of already resolved local presets.
+///
+/// This service is pure: it consumes resolved effective preset values and
+/// never reads files, holds a printer client or starts a process.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ComparisonService;
+
+impl ComparisonService {
+    /// Build the typed comparison result from two resolved effective presets.
+    pub fn compare_effective(
+        &self,
+        left: &EffectivePreset,
+        right: &EffectivePreset,
+    ) -> ComparisonResult {
+        let differences = diff_values(&left.values, &right.values);
+        let summary = ComparisonSummary {
+            difference_count: differences.len(),
+        };
+        ComparisonResult {
+            left: reference_from_summary(&left.summary),
+            right: reference_from_summary(&right.summary),
+            differences,
+            summary,
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+/// Shared comparison operation implemented by local and injected services.
+pub trait ProfileComparison: Send + Sync {
+    fn compare(&self, request: &ComparisonRequest) -> Result<ComparisonResult, Error>;
+}
+
+/// Shared library-level comparison handler used by both transports.
+pub fn handle_comparison(
+    service: &dyn ProfileComparison,
+    request: &ComparisonRequest,
+) -> Result<ComparisonResult, Error> {
+    service.compare(request)
+}
+
+/// Comparison service backed by one local configuration file.
+///
+/// Profile configuration is read lazily per comparison through the profile
+/// adapters. The printer configuration section is never consulted and no
+/// printer client is constructed.
+#[derive(Debug, Clone)]
+pub struct LocalComparisonService {
+    config: ConfigFile,
+    comparison: ComparisonService,
+}
+
+impl LocalComparisonService {
+    pub fn new(config: ConfigFile) -> Self {
+        Self {
+            config,
+            comparison: ComparisonService,
+        }
+    }
+
+    pub fn from_config_path(path: impl Into<std::path::PathBuf>) -> Self {
+        Self::new(ConfigFile::new(path))
+    }
+
+    /// Compare using explicit profile configuration and root environment.
+    pub fn compare_with_environment(
+        &self,
+        profiles: &ProfileConfig,
+        env: &RootEnvironment,
+        request: &ComparisonRequest,
+    ) -> Result<ComparisonResult, Error> {
+        let left = resolve_side("left", profiles, env, &request.left)?;
+        let right = resolve_side("right", profiles, env, &request.right)?;
+        Ok(self.comparison.compare_effective(&left, &right))
+    }
+}
+
+impl ProfileComparison for LocalComparisonService {
+    fn compare(&self, request: &ComparisonRequest) -> Result<ComparisonResult, Error> {
+        let profiles = self.config.profiles()?;
+        let env = RootEnvironment::current().ok_or_else(|| Error::Internal {
+            message: "profile root discovery is unsupported on this platform".to_string(),
+        })?;
+        self.compare_with_environment(&profiles, &env, request)
+    }
+}
+
+fn resolve_side(
+    side: &str,
+    profiles: &ProfileConfig,
+    env: &RootEnvironment,
+    selector: &ProfileSelector,
+) -> Result<EffectivePreset, Error> {
+    resolve_effective_preset(profiles, env, selector)
+        .map_err(|error| side_error(side, selector, error))
+}
+
+fn side_error(side: &str, selector: &ProfileSelector, error: Error) -> Error {
+    match error {
+        Error::Preset { message } if message.starts_with("preset ") => Error::Preset {
+            message: format!(
+                "{side} preset [{} {} {}]: {message}",
+                slicer_name(selector.slicer),
+                kind_name(selector.kind),
+                selector.id
+            ),
+        },
+        Error::Preset { message } => Error::Preset {
+            message: format!("{side} preset selection: {message}"),
+        },
+        other => other,
+    }
+}
+
+fn reference_from_summary(summary: &PresetSummary) -> PresetReference {
+    PresetReference {
+        slicer: summary.slicer,
+        kind: summary.kind,
+        origin: summary.origin,
+        id: summary.id.clone(),
+        name: summary.name.clone(),
+        slicer_version: None,
+    }
+}
+
+fn slicer_name(slicer: Slicer) -> &'static str {
+    match slicer {
+        Slicer::QidiStudio => "qidi_studio",
+        Slicer::OrcaSlicer => "orca_slicer",
+    }
+}
+
+fn kind_name(kind: PresetKind) -> &'static str {
+    match kind {
+        PresetKind::Machine => "machine",
+        PresetKind::Process => "process",
+        PresetKind::Filament => "filament",
     }
 }

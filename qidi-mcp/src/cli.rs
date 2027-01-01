@@ -1,11 +1,16 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::comparison::handle_comparison;
 use crate::mcp::serve_stdio;
-use crate::model::{Error, PresetKind, PresetOrigin, PrinterStatus, ProfileList, Slicer};
-use crate::services::Services;
+use crate::model::{
+    ComparisonRequest, ComparisonResult, DifferenceSide, DifferenceState, Error, PresetKind,
+    PresetOrigin, PrinterStatus, ProfileList, Slicer,
+};
+use crate::services::{Composition, PrinterCollaborators, Services};
 
 const DEFAULT_CONFIG_PATH: &str = "qidic.toml";
 
@@ -81,9 +86,17 @@ struct ProfileListArgs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum OutputFormat {
+pub enum OutputFormat {
     Text,
     Json,
+}
+
+/// Protocol input for the in-process `qidic profiles compare` entry point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfilesCompareInput {
+    pub config_path: PathBuf,
+    pub request: ComparisonRequest,
+    pub format: OutputFormat,
 }
 
 /// Run the parsed command-line interface.
@@ -287,5 +300,124 @@ fn format_number(value: f64) -> String {
         "0".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+/// In-process CLI entry point for `qidic profiles compare`.
+///
+/// Accepts the protocol input and separate output writers instead of reading
+/// process arguments or standard streams. The composition seam is used from
+/// the configuration path with the supplied collaborators.
+pub fn profiles_compare_entry(
+    input: &ProfilesCompareInput,
+    collaborators: PrinterCollaborators,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let composition = Composition::with_collaborators(input.config_path.clone(), collaborators);
+    let service = composition.comparison_service();
+    match handle_comparison(&service, &input.request) {
+        Ok(result) => {
+            let rendered = match input.format {
+                OutputFormat::Text => render_comparison_text(&result),
+                OutputFormat::Json => match serde_json::to_string_pretty(&result) {
+                    Ok(json) => json,
+                    Err(_) => {
+                        let _ = writeln!(
+                            stderr,
+                            "Error [internal]: could not serialize profile comparison"
+                        );
+                        return ExitCode::from(1);
+                    }
+                },
+            };
+            if writeln!(stdout, "{rendered}")
+                .and_then(|_| stdout.flush())
+                .is_err()
+            {
+                let _ = writeln!(
+                    stderr,
+                    "Error [internal]: could not write comparison output"
+                );
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let _ = writeln!(stderr, "Error [{}]: {error}", error.kind());
+            let _ = stderr.flush();
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Production wrapper for the CLI comparison entry point.
+///
+/// Passes process standard streams and production printer collaborators.
+pub fn profiles_compare_process(input: &ProfilesCompareInput) -> ExitCode {
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut stdout = stdout.lock();
+    let mut stderr = stderr.lock();
+    profiles_compare_entry(
+        input,
+        PrinterCollaborators::production(),
+        &mut stdout,
+        &mut stderr,
+    )
+}
+
+fn render_comparison_text(result: &ComparisonResult) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Left: {} {} {}: {} [{}]",
+        slicer_label(result.left.slicer),
+        preset_kind_label(result.left.kind),
+        origin_label(result.left.origin),
+        result.left.name,
+        result.left.id
+    ));
+    lines.push(format!(
+        "Right: {} {} {}: {} [{}]",
+        slicer_label(result.right.slicer),
+        preset_kind_label(result.right.kind),
+        origin_label(result.right.origin),
+        result.right.name,
+        result.right.id
+    ));
+    lines.push(format!("Differences: {}", result.summary.difference_count));
+    for difference in &result.differences {
+        let path = if difference.path.is_empty() {
+            "(root)".to_string()
+        } else {
+            difference.path.join(".")
+        };
+        lines.push(format!(
+            "{path}: {} -> {}",
+            render_difference_side(&difference.left),
+            render_difference_side(&difference.right)
+        ));
+    }
+    for diagnostic in &result.diagnostics {
+        lines.push(format!(
+            "Diagnostic ({} {} {} {}): {}",
+            slicer_label(diagnostic.slicer),
+            preset_kind_label(diagnostic.kind),
+            origin_label(diagnostic.origin),
+            diagnostic.id,
+            diagnostic.message
+        ));
+    }
+    lines.join("\n")
+}
+
+fn render_difference_side(side: &DifferenceSide) -> String {
+    match side.state {
+        DifferenceState::Missing => "<missing>".to_string(),
+        DifferenceState::Null => "null".to_string(),
+        DifferenceState::EmptyString => "\"\"".to_string(),
+        DifferenceState::EmptyArray => "[]".to_string(),
+        DifferenceState::Value => serde_json::to_string(&side.value)
+            .unwrap_or_else(|_| "<serialization-failed>".to_string()),
     }
 }

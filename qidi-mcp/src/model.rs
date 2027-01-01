@@ -98,12 +98,24 @@ pub struct ProfileList {
 /// A selector without an origin matches presets of either origin; an explicit
 /// origin restricts matching to that origin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileSelector {
     pub slicer: Slicer,
     pub kind: PresetKind,
     #[serde(default)]
     pub origin: Option<PresetOrigin>,
     pub id: String,
+}
+
+/// Typed request for comparing two explicitly selected presets.
+///
+/// The request carries only selectors. Profile roots and other locations come
+/// from the local configuration file, never from protocol input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonRequest {
+    pub left: ProfileSelector,
+    pub right: ProfileSelector,
 }
 
 /// Display reference for a selected preset in a comparison result.

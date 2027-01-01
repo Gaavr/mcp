@@ -1,6 +1,8 @@
 //! MCP server over stdio backed by injected read-only services.
 
 use std::fmt;
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
 use rmcp::handler::server::common::reject_cursor;
@@ -14,8 +16,9 @@ use rmcp::{RoleServer, ServerHandler, ServiceExt};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::model::Error;
-use crate::services::Services;
+use crate::comparison::handle_comparison;
+use crate::model::{ComparisonRequest, ComparisonResult, Error};
+use crate::services::{Composition, PrinterCollaborators, Services};
 
 const PRINTER_STATUS_TOOL: &str = "printer_status";
 const PROFILES_LIST_TOOL: &str = "profiles_list";
@@ -199,4 +202,83 @@ where
         Ok(reason) => Err(ServeError::Stopped(reason)),
         Err(error) => Err(ServeError::Task(error)),
     }
+}
+
+/// Outcome of one in-process `profiles_compare` MCP tool call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ComparisonToolOutcome {
+    Comparison(ComparisonResult),
+    Error(Error),
+}
+
+impl ComparisonToolOutcome {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+
+    pub fn payload(&self) -> serde_json::Value {
+        match self {
+            Self::Comparison(result) => serde_json::to_value(result)
+                .unwrap_or_else(|_| json!({"kind": "internal", "message": "serialization failed"})),
+            Self::Error(error) => serde_json::to_value(error)
+                .unwrap_or_else(|_| json!({"kind": "internal", "message": "serialization failed"})),
+        }
+    }
+}
+
+/// Decode MCP comparison arguments into typed selectors.
+///
+/// Rejects roots, paths, URLs, commands and any other unknown fields before
+/// any file access.
+pub fn decode_comparison_request(input: &serde_json::Value) -> Result<ComparisonRequest, Error> {
+    serde_json::from_value(input.clone()).map_err(|_| Error::Preset {
+        message: "invalid comparison request: only left and right preset selectors are accepted"
+            .to_string(),
+    })
+}
+
+/// In-process MCP entry point for the `profiles_compare` tool.
+///
+/// Accepts protocol input arguments and writes the serialized tool payload to
+/// the supplied output writer. The shared comparison handler and composition
+/// seam are used from the local configuration path.
+pub fn profiles_compare_tool_entry(
+    input: &serde_json::Value,
+    config_path: &Path,
+    collaborators: PrinterCollaborators,
+    output: &mut dyn Write,
+) -> Result<ComparisonToolOutcome, Error> {
+    let outcome = match decode_comparison_request(input) {
+        Ok(request) => {
+            let composition =
+                Composition::with_collaborators(config_path.to_path_buf(), collaborators);
+            let service = composition.comparison_service();
+            match handle_comparison(&service, &request) {
+                Ok(result) => ComparisonToolOutcome::Comparison(result),
+                Err(error) => ComparisonToolOutcome::Error(error),
+            }
+        }
+        Err(error) => ComparisonToolOutcome::Error(error),
+    };
+    serde_json::to_writer(&mut *output, &outcome.payload()).map_err(|_| Error::Internal {
+        message: "could not serialize comparison tool result".to_string(),
+    })?;
+    Ok(outcome)
+}
+
+/// Production wrapper for the in-process MCP comparison entry point.
+///
+/// Uses production printer collaborators; the MCP server passes its protocol
+/// stream writer.
+pub fn profiles_compare_tool_production<W: Write>(
+    input: &serde_json::Value,
+    config_path: &Path,
+    output: &mut W,
+) -> Result<ComparisonToolOutcome, Error> {
+    profiles_compare_tool_entry(
+        input,
+        config_path,
+        PrinterCollaborators::production(),
+        output,
+    )
 }
