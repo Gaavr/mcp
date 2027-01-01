@@ -1,8 +1,10 @@
 //! Offline profile listing shared by the CLI and MCP transports.
 
 use crate::config::ProfileConfig;
+use crate::index::SelectorCandidate;
 use crate::model::{
-    PresetKind, PresetOrigin, PresetSummary, ProfileDiagnostic, ProfileList, Slicer,
+    Error, PresetKind, PresetOrigin, PresetSummary, ProfileDiagnostic, ProfileList,
+    ProfileSelector, Slicer,
 };
 use crate::orca::OrcaIndex;
 use crate::qidi::QidiIndex;
@@ -15,6 +17,82 @@ use crate::roots::{ProfileRoot, RootEnvironment, resolve_profile_roots};
 pub fn list_profiles(config: &ProfileConfig, env: &RootEnvironment) -> ProfileList {
     let roots = resolve_profile_roots(config, env);
     list_profiles_from_roots(&roots)
+}
+
+/// Resolve one explicit profile selector over configured local roots.
+///
+/// Every matching selectable preset candidate across all roots is considered,
+/// including candidates whose identity is collapsed in the listing index. A
+/// selector without an origin accepts either origin. Exactly one candidate
+/// must match; zero matches is unknown and multiple matches are ambiguous
+/// regardless of origin or root order.
+pub fn resolve_profile(
+    config: &ProfileConfig,
+    env: &RootEnvironment,
+    selector: &ProfileSelector,
+) -> Result<PresetSummary, Error> {
+    let roots = resolve_profile_roots(config, env);
+    resolve_profile_from_roots(&roots, selector)
+}
+
+/// Resolve one explicit profile selector over already resolved roots.
+///
+/// Synthetic roots carrying explicit origins may be passed directly. Hidden
+/// bases are not selectable and never resolve.
+pub fn resolve_profile_from_roots(
+    roots: &[ProfileRoot],
+    selector: &ProfileSelector,
+) -> Result<PresetSummary, Error> {
+    let (matched, hidden) = match selector.slicer {
+        Slicer::QidiStudio => {
+            let index = QidiIndex::build(roots);
+            collect_matches(index.selector_candidates(), selector)
+        }
+        Slicer::OrcaSlicer => {
+            let index = OrcaIndex::build(roots);
+            collect_matches(index.selector_candidates(), selector)
+        }
+    };
+
+    let mut matched = matched;
+    match matched.len() {
+        0 if hidden > 0 => Err(Error::Preset {
+            message: "unknown profile selection: hidden base is not selectable".to_string(),
+        }),
+        0 => Err(Error::Preset {
+            message: "unknown profile selection".to_string(),
+        }),
+        1 => Ok(matched.remove(0)),
+        count => Err(Error::Preset {
+            message: format!("ambiguous profile selection: {count} matching candidates"),
+        }),
+    }
+}
+
+fn collect_matches(
+    candidates: &[SelectorCandidate],
+    selector: &ProfileSelector,
+) -> (Vec<PresetSummary>, usize) {
+    let mut matched = Vec::new();
+    let mut hidden = 0;
+    for candidate in candidates {
+        let summary = &candidate.summary;
+        if summary.kind != selector.kind || summary.id != selector.id {
+            continue;
+        }
+        if selector
+            .origin
+            .is_some_and(|origin| summary.origin != origin)
+        {
+            continue;
+        }
+        if candidate.selectable {
+            matched.push(summary.clone());
+        } else {
+            hidden += 1;
+        }
+    }
+    (matched, hidden)
 }
 
 /// Index presets from already resolved roots without network access.

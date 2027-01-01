@@ -54,11 +54,22 @@ pub struct IndexDiagnostic {
     pub message: String,
 }
 
+/// A parsed preset candidate before duplicate identities are collapsed.
+///
+/// Selector resolution counts every matching candidate across all roots, so
+/// candidates keep duplicates that the listing index omits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectorCandidate {
+    pub summary: PresetSummary,
+    pub selectable: bool,
+}
+
 /// Index of local presets for one slicer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct PresetIndex {
     entries: Vec<IndexEntry>,
     diagnostics: Vec<IndexDiagnostic>,
+    candidates: Vec<SelectorCandidate>,
 }
 
 impl PresetIndex {
@@ -99,12 +110,18 @@ impl PresetIndex {
             .map(|entry| entry.summary.clone())
             .collect()
     }
+
+    /// Every parsed preset candidate, including duplicate identities.
+    pub(crate) fn selector_candidates(&self) -> &[SelectorCandidate] {
+        &self.candidates
+    }
 }
 
 struct Builder {
     slicer: Slicer,
     entries: Vec<IndexEntry>,
     diagnostics: Vec<IndexDiagnostic>,
+    candidates: Vec<SelectorCandidate>,
     seen: HashSet<(PresetKind, PresetOrigin, String)>,
 }
 
@@ -114,24 +131,31 @@ impl Builder {
             slicer,
             entries: Vec::new(),
             diagnostics: Vec::new(),
+            candidates: Vec::new(),
             seen: HashSet::new(),
         }
     }
 
     fn insert(&mut self, origin: PresetOrigin, kind: PresetKind, id: String, parsed: ParsedPreset) {
+        let summary = PresetSummary {
+            slicer: self.slicer,
+            kind,
+            origin,
+            id: id.clone(),
+            name: parsed.name,
+        };
+        self.candidates.push(SelectorCandidate {
+            summary: summary.clone(),
+            selectable: parsed.selectable,
+        });
+
         let key = (kind, origin, id.clone());
         if !self.seen.insert(key) {
             self.diagnostic(origin, Some(kind), id, "duplicate preset identity");
             return;
         }
         self.entries.push(IndexEntry {
-            summary: PresetSummary {
-                slicer: self.slicer,
-                kind,
-                origin,
-                id,
-                name: parsed.name,
-            },
+            summary,
             inherits: parsed.inherits,
             selectable: parsed.selectable,
             resolved: false,
@@ -189,9 +213,27 @@ impl Builder {
                     &right.message,
                 ))
         });
+        let mut candidates = self.candidates;
+        candidates.sort_by(|left, right| {
+            (
+                kind_rank(left.summary.kind),
+                origin_rank(left.summary.origin),
+                left.summary.id.as_str(),
+                left.summary.name.as_str(),
+                left.selectable,
+            )
+                .cmp(&(
+                    kind_rank(right.summary.kind),
+                    origin_rank(right.summary.origin),
+                    right.summary.id.as_str(),
+                    right.summary.name.as_str(),
+                    right.selectable,
+                ))
+        });
         PresetIndex {
             entries,
             diagnostics: self.diagnostics,
+            candidates,
         }
     }
 }
