@@ -6,9 +6,10 @@
 //! mutated. Environment-dependent tests install sentinel slicer executables on
 //! `PATH` and recording proxy variables behind a guard that restores the
 //! previous environment on drop, and point `HOME` and `XDG_CONFIG_HOME` at
-//! test-owned synthetic directories. Comparisons are observed only through the
-//! shared comparison service and composition seam; no CLI or MCP entry point
-//! is invoked.
+//! test-owned synthetic directories. Comparisons are observed through the
+//! shared comparison service and composition seam and through the in-process
+//! CLI and MCP comparison entry points; no separate `qidic` child process is
+//! started.
 
 mod support;
 
@@ -18,18 +19,20 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use qidi_mcp::cli::{OutputFormat, ProfilesCompareInput, profiles_compare_entry};
 use qidi_mcp::comparison::handle_comparison;
 use qidi_mcp::config::ConfigFile;
+use qidi_mcp::mcp::{ComparisonToolOutcome, profiles_compare_tool_entry};
 use qidi_mcp::model::{
-    ComparisonRequest, Error, PresetKind, PresetOrigin, ProfileSelector, Slicer,
+    ComparisonRequest, ComparisonResult, Error, PresetKind, PresetOrigin, ProfileSelector, Slicer,
 };
-use qidi_mcp::services::Composition;
+use qidi_mcp::services::{Composition, PrinterCollaborators};
 use serde_json::{Value, json};
 
 use support::{RecordingCollaborators, TempDir};
@@ -75,7 +78,7 @@ const SLICER_EXECUTABLE_NAMES: [&str; 14] = [
     "orca-slicer-cli",
 ];
 
-const REQUIRED_COMPARISON_PATH_MODULES: [&str; 8] = [
+const REQUIRED_COMPARISON_PATH_MODULES: [&str; 10] = [
     "comparison.rs",
     "services.rs",
     "profiles.rs",
@@ -84,9 +87,9 @@ const REQUIRED_COMPARISON_PATH_MODULES: [&str; 8] = [
     "roots.rs",
     "qidi.rs",
     "orca.rs",
+    "cli.rs",
+    "mcp.rs",
 ];
-
-const EXCLUDED_TRANSPORT_MODULES: [&str; 2] = ["cli.rs", "mcp.rs"];
 
 fn write_json(path: &Path, value: &Value) {
     if let Some(parent) = path.parent() {
@@ -253,6 +256,141 @@ fn exercise_successful_and_failing_comparisons(composition: &Composition) {
     assert_failing_comparison(composition);
 }
 
+fn request_json(request: &ComparisonRequest) -> Value {
+    serde_json::to_value(request).expect("serialize comparison request")
+}
+
+fn assert_cli_entry_success(case: &OfflineCase<'_>) {
+    let input = ProfilesCompareInput {
+        config_path: case.config_path().to_path_buf(),
+        request: success_request(),
+        format: OutputFormat::Json,
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let exit = profiles_compare_entry(&input, case.collaborators.clone(), &mut stdout, &mut stderr);
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    assert_eq!(
+        exit,
+        ExitCode::SUCCESS,
+        "in-process CLI comparison must exit zero for a successful comparison; stderr: {stderr_text}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "in-process CLI comparison must not write stderr: {stderr_text}"
+    );
+    let result: ComparisonResult = serde_json::from_slice(&stdout)
+        .unwrap_or_else(|error| panic!("in-process CLI comparison must print JSON: {error}"));
+    assert_eq!(result.left.name, "Left");
+    assert_eq!(result.right.name, "Right");
+    assert_eq!(result.right.slicer, Slicer::OrcaSlicer);
+    assert_eq!(result.summary.difference_count, 2);
+    assert!(result.diagnostics.is_empty());
+}
+
+fn assert_cli_entry_failure(case: &OfflineCase<'_>) {
+    let input = ProfilesCompareInput {
+        config_path: case.config_path().to_path_buf(),
+        request: failure_request(),
+        format: OutputFormat::Json,
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let exit = profiles_compare_entry(&input, case.collaborators.clone(), &mut stdout, &mut stderr);
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    assert_ne!(
+        exit,
+        ExitCode::SUCCESS,
+        "in-process CLI comparison must exit nonzero for a broken preset chain"
+    );
+    assert!(
+        stdout.is_empty(),
+        "in-process CLI comparison must not print a partial result"
+    );
+    assert!(
+        stderr_text.contains("Error [preset]:"),
+        "in-process CLI failure must be a preset error, got: {stderr_text}"
+    );
+    assert!(
+        stderr_text.contains("missing parent"),
+        "in-process CLI failure must identify the broken inheritance chain: {stderr_text}"
+    );
+    assert!(
+        !stderr_text.contains("invalid_printer_config"),
+        "in-process CLI failure must not be caused by printer configuration: {stderr_text}"
+    );
+}
+
+fn assert_mcp_entry_success(case: &OfflineCase<'_>) {
+    let input = request_json(&success_request());
+    let mut output = Vec::new();
+    let outcome = profiles_compare_tool_entry(
+        &input,
+        case.config_path(),
+        case.collaborators.clone(),
+        &mut output,
+    )
+    .expect("in-process MCP comparison entry must serialize its payload");
+    let result = match outcome {
+        ComparisonToolOutcome::Comparison(result) => result,
+        ComparisonToolOutcome::Error(error) => {
+            panic!("in-process MCP comparison must succeed, got {error:?}")
+        }
+    };
+    assert_eq!(result.left.name, "Left");
+    assert_eq!(result.right.name, "Right");
+    assert_eq!(result.right.slicer, Slicer::OrcaSlicer);
+    assert_eq!(result.summary.difference_count, 2);
+    assert!(result.diagnostics.is_empty());
+    let payload: Value =
+        serde_json::from_slice(&output).expect("in-process MCP comparison must write JSON");
+    assert_eq!(
+        payload,
+        serde_json::to_value(&result).expect("serialize MCP comparison result")
+    );
+}
+
+fn assert_mcp_entry_failure(case: &OfflineCase<'_>) {
+    let input = request_json(&failure_request());
+    let mut output = Vec::new();
+    let outcome = profiles_compare_tool_entry(
+        &input,
+        case.config_path(),
+        case.collaborators.clone(),
+        &mut output,
+    )
+    .expect("in-process MCP comparison entry must serialize error payload");
+    let error = match outcome {
+        ComparisonToolOutcome::Error(error) => error,
+        ComparisonToolOutcome::Comparison(result) => {
+            panic!("in-process MCP comparison of broken chain must fail, got {result:?}")
+        }
+    };
+    assert!(
+        matches!(&error, Error::Preset { .. }),
+        "in-process MCP failure must be a preset error, got {error:?}"
+    );
+    assert!(
+        error.message().contains("missing parent"),
+        "in-process MCP failure must identify the broken inheritance chain: {}",
+        error.message()
+    );
+    let payload: Value =
+        serde_json::from_slice(&output).expect("in-process MCP error must write JSON");
+    assert_eq!(payload["kind"], json!("preset"));
+    assert_eq!(payload["message"], json!(error.message()));
+}
+
+fn assert_successful_entry_points(case: &OfflineCase<'_>) {
+    assert_cli_entry_success(case);
+    assert_mcp_entry_success(case);
+}
+
+fn assert_failing_entry_points(case: &OfflineCase<'_>) {
+    assert_cli_entry_failure(case);
+    assert_mcp_entry_failure(case);
+}
+
 struct RecordingListener {
     addr: SocketAddr,
     accepted: Arc<AtomicUsize>,
@@ -335,22 +473,24 @@ impl RecordingListener {
         self.received_bytes.load(Ordering::SeqCst)
     }
 
+    fn violation(&self) -> Option<String> {
+        let accepted = self.accepted();
+        if accepted != 0 {
+            return Some(format!(
+                "recording listener accepted {accepted} TCP connection(s)"
+            ));
+        }
+        let received_bytes = self.received_bytes();
+        if received_bytes != 0 {
+            return Some(format!(
+                "recording listener received {received_bytes} byte(s)"
+            ));
+        }
+        None
+    }
+
     fn assert_silent(&self, context: &str) {
-        support::assert_no_side_effects(context, || {
-            let accepted = self.accepted();
-            if accepted != 0 {
-                return Some(format!(
-                    "recording listener accepted {accepted} TCP connection(s)"
-                ));
-            }
-            let received_bytes = self.received_bytes();
-            if received_bytes != 0 {
-                return Some(format!(
-                    "recording listener received {received_bytes} byte(s)"
-                ));
-            }
-            None
-        });
+        support::assert_no_side_effects(context, || self.violation());
     }
 }
 
@@ -568,37 +708,47 @@ impl<'a> OfflineEnvironment<'a> {
             .collect()
     }
 
-    fn assert_no_slicer_processes_recorded(&self, context: &str) {
-        support::assert_no_side_effects(context, || {
-            let recorded = self.recorded_slicer_processes();
-            if recorded.is_empty() {
-                None
-            } else {
-                Some(format!(
-                    "sentinel slicer shims recorded child process(es): {recorded:?}"
-                ))
-            }
-        });
-    }
-
-    fn assert_no_slicer_started(&self, context: &str) {
-        support::assert_no_side_effects(context, || {
-            if self.shim_marker.exists() {
-                return Some("a sentinel slicer shim created a marker file".to_string());
-            }
-            for (pid, name) in self.recorded_slicer_processes() {
-                if process_is_running(pid) {
-                    return Some(format!(
-                        "sentinel slicer shim {name} process {pid} is still running"
-                    ));
-                }
-            }
+    fn slicer_processes_recorded_violation(&self) -> Option<String> {
+        let recorded = self.recorded_slicer_processes();
+        if recorded.is_empty() {
             None
-        });
+        } else {
+            Some(format!(
+                "sentinel slicer shims recorded child process(es): {recorded:?}"
+            ))
+        }
     }
 
+    fn slicer_started_violation(&self) -> Option<String> {
+        if self.shim_marker.exists() {
+            return Some("a sentinel slicer shim created a marker file".to_string());
+        }
+        for (pid, name) in self.recorded_slicer_processes() {
+            if process_is_running(pid) {
+                return Some(format!(
+                    "sentinel slicer shim {name} process {pid} is still running"
+                ));
+            }
+        }
+        None
+    }
+
+    fn proxy_violation(&self) -> Option<String> {
+        self.proxy.violation()
+    }
+
+    fn assert_no_slicer_processes_recorded(&self, context: &str) {
+        support::assert_no_side_effects(context, || self.slicer_processes_recorded_violation());
+    }
+
+    #[allow(dead_code)]
+    fn assert_no_slicer_started(&self, context: &str) {
+        support::assert_no_side_effects(context, || self.slicer_started_violation());
+    }
+
+    #[allow(dead_code)]
     fn assert_proxy_silent(&self, context: &str) {
-        self.proxy.assert_silent(context);
+        support::assert_no_side_effects(context, || self.proxy_violation());
     }
 
     fn remove_slicer_artifacts(&self) {
@@ -637,6 +787,7 @@ impl Drop for OfflineEnvironment<'_> {
 struct OfflineCase<'a> {
     environment: OfflineEnvironment<'a>,
     recorder: RecordingCollaborators,
+    collaborators: PrinterCollaborators,
     composition: Composition,
     config_path: PathBuf,
     _dir: TempDir,
@@ -650,10 +801,12 @@ impl<'a> OfflineCase<'a> {
         let config_path =
             fixtures.write_config(dir.path(), &format!("{label}.toml"), printer_section);
         let (collaborators, recorder) = RecordingCollaborators::install();
-        let composition = Composition::with_collaborators(config_path.clone(), collaborators);
+        let composition =
+            Composition::with_collaborators(config_path.clone(), collaborators.clone());
         Self {
             environment,
             recorder,
+            collaborators,
             composition,
             config_path,
             _dir: dir,
@@ -662,6 +815,18 @@ impl<'a> OfflineCase<'a> {
 
     fn config_path(&self) -> &Path {
         &self.config_path
+    }
+
+    /// Poll the whole prohibited-side-effect battery in one settle-grace window.
+    fn assert_all_silent(&self, listener: Option<&RecordingListener>, context: &str) {
+        support::assert_no_side_effects(context, || {
+            self.recorder
+                .violation()
+                .or_else(|| listener.and_then(RecordingListener::violation))
+                .or_else(|| self.environment.proxy_violation())
+                .or_else(|| self.environment.slicer_started_violation())
+                .or_else(|| self.environment.slicer_processes_recorded_violation())
+        });
     }
 }
 
@@ -830,19 +995,11 @@ fn successful_and_failing_comparisons_ignore_invalid_printer_configuration() {
         .expect_err("synthetic printer configuration must be deliberately invalid");
     assert!(matches!(printer, Error::InvalidPrinterConfig { .. }));
 
-    case.recorder.assert_silent("before comparison");
-    case.environment.assert_proxy_silent("before comparison");
-    case.environment
-        .assert_no_slicer_started("before comparison");
-    case.environment
-        .assert_no_slicer_processes_recorded("before comparison");
+    case.assert_all_silent(None, "before comparison");
 
     exercise_successful_and_failing_comparisons(&case.composition);
 
-    case.recorder.assert_silent("after comparison");
-    case.environment.assert_proxy_silent("after comparison");
-    case.environment
-        .assert_no_slicer_started("after comparison");
+    case.assert_all_silent(None, "after comparison");
 }
 
 #[test]
@@ -860,20 +1017,11 @@ fn successful_and_failing_comparisons_do_not_construct_printer_client_for_listen
         .expect("recording listener printer configuration must be valid");
     assert_eq!(printer.base_url(), listener.url());
 
-    case.recorder.assert_silent("before comparison");
-    listener.assert_silent("before comparison");
-    case.environment
-        .assert_no_slicer_started("before comparison");
-    case.environment
-        .assert_no_slicer_processes_recorded("before comparison");
+    case.assert_all_silent(Some(&listener), "before comparison");
 
     exercise_successful_and_failing_comparisons(&case.composition);
 
-    case.recorder.assert_silent("after comparison");
-    listener.assert_silent("after comparison");
-    case.environment.assert_proxy_silent("after comparison");
-    case.environment
-        .assert_no_slicer_started("after comparison");
+    case.assert_all_silent(Some(&listener), "after comparison");
 }
 
 #[test]
@@ -886,30 +1034,15 @@ fn successful_and_failing_comparisons_make_no_network_attempts() {
     );
     let case = OfflineCase::new(&serial, "network", &printer_section);
 
-    case.recorder.assert_silent("before comparison");
-    listener.assert_silent("before comparison");
-    case.environment.assert_proxy_silent("before comparison");
-    case.environment
-        .assert_no_slicer_started("before comparison");
-    case.environment
-        .assert_no_slicer_processes_recorded("before comparison");
+    case.assert_all_silent(Some(&listener), "before comparison");
 
     assert_successful_comparison(&case.composition);
-    listener.assert_silent("after successful comparison");
-    case.environment
-        .assert_proxy_silent("after successful comparison");
+    case.assert_all_silent(Some(&listener), "after successful comparison");
 
     assert_failing_comparison(&case.composition);
-    listener.assert_silent("after failing comparison");
-    case.environment
-        .assert_proxy_silent("after failing comparison");
+    case.assert_all_silent(Some(&listener), "after failing comparison");
 
-    listener.assert_silent("after comparison settled");
-    case.environment
-        .assert_proxy_silent("after comparison settled");
-    case.recorder.assert_silent("after comparison");
-    case.environment
-        .assert_no_slicer_started("after comparison");
+    case.assert_all_silent(Some(&listener), "after comparison settled");
 }
 
 #[test]
@@ -921,18 +1054,100 @@ fn successful_and_failing_comparisons_spawn_no_slicer_process() {
         listener.url()
     );
     let case = OfflineCase::new(&serial, "process", &printer_section);
-    case.environment
-        .assert_no_slicer_started("before comparison");
-    case.environment
-        .assert_no_slicer_processes_recorded("before comparison");
+    case.assert_all_silent(Some(&listener), "before comparison");
 
     exercise_successful_and_failing_comparisons(&case.composition);
 
-    case.environment
-        .assert_no_slicer_started("after comparison");
-    case.recorder.assert_silent("after comparison");
-    listener.assert_silent("after comparison");
-    case.environment.assert_proxy_silent("after comparison");
+    case.assert_all_silent(Some(&listener), "after comparison");
+}
+
+#[test]
+fn cli_and_mcp_entry_points_ignore_invalid_printer_configuration() {
+    let serial = SerialGuard::acquire();
+    let case = OfflineCase::new(
+        &serial,
+        "entry-invalid-printer",
+        "[printer]\nbase_url = \"ftp://invalid-printer\"\n",
+    );
+
+    let printer = ConfigFile::new(case.config_path().to_path_buf())
+        .printer()
+        .expect_err("synthetic printer configuration must be deliberately invalid");
+    assert!(matches!(printer, Error::InvalidPrinterConfig { .. }));
+
+    case.assert_all_silent(None, "before entry point comparisons");
+
+    assert_successful_entry_points(&case);
+    case.assert_all_silent(None, "after successful entry point comparisons");
+
+    assert_failing_entry_points(&case);
+    case.assert_all_silent(None, "after failing entry point comparisons");
+}
+
+#[test]
+fn cli_and_mcp_entry_points_do_not_construct_printer_client_for_listener() {
+    let serial = SerialGuard::acquire();
+    let listener = RecordingListener::start();
+    let printer_section = format!(
+        "[printer]\nbase_url = \"{}\"\ntimeout_ms = 100\n",
+        listener.url()
+    );
+    let case = OfflineCase::new(&serial, "entry-listener-printer", &printer_section);
+
+    let printer = ConfigFile::new(case.config_path().to_path_buf())
+        .printer()
+        .expect("recording listener printer configuration must be valid");
+    assert_eq!(printer.base_url(), listener.url());
+
+    case.assert_all_silent(Some(&listener), "before entry point comparisons");
+
+    assert_successful_entry_points(&case);
+    case.assert_all_silent(Some(&listener), "after successful entry point comparisons");
+
+    assert_failing_entry_points(&case);
+    case.assert_all_silent(Some(&listener), "after failing entry point comparisons");
+}
+
+#[test]
+fn cli_and_mcp_entry_points_make_no_network_attempts() {
+    let serial = SerialGuard::acquire();
+    let listener = RecordingListener::start();
+    let printer_section = format!(
+        "[printer]\nbase_url = \"{}\"\ntimeout_ms = 100\n",
+        listener.url()
+    );
+    let case = OfflineCase::new(&serial, "entry-network", &printer_section);
+
+    case.assert_all_silent(Some(&listener), "before entry point comparisons");
+
+    assert_successful_entry_points(&case);
+    case.assert_all_silent(Some(&listener), "after successful entry point comparisons");
+
+    assert_failing_entry_points(&case);
+    case.assert_all_silent(Some(&listener), "after failing entry point comparisons");
+
+    case.assert_all_silent(Some(&listener), "after entry point comparisons settled");
+}
+
+#[test]
+fn cli_and_mcp_entry_points_spawn_no_slicer_process() {
+    let serial = SerialGuard::acquire();
+    let listener = RecordingListener::start();
+    let printer_section = format!(
+        "[printer]\nbase_url = \"{}\"\ntimeout_ms = 100\n",
+        listener.url()
+    );
+    let case = OfflineCase::new(&serial, "entry-process", &printer_section);
+
+    case.assert_all_silent(Some(&listener), "before entry point comparisons");
+
+    assert_successful_entry_points(&case);
+    case.assert_all_silent(Some(&listener), "after successful entry point comparisons");
+
+    assert_failing_entry_points(&case);
+    case.assert_all_silent(Some(&listener), "after failing entry point comparisons");
+
+    assert_comparison_path_has_no_process_launch();
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1219,22 +1434,13 @@ fn process_launch_construct(source: &str) -> Option<&'static str> {
     detect_process_launch(&tokens)
 }
 
-fn collect_rust_files(directory: &Path, src_dir: &Path, files: &mut Vec<PathBuf>) {
+fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(directory).expect("read source directory") {
         let entry = entry.expect("read source entry");
         let path = entry.path();
         if entry.file_type().expect("read source entry type").is_dir() {
-            collect_rust_files(&path, src_dir, files);
+            collect_rust_files(&path, files);
         } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-            let relative = path
-                .strip_prefix(src_dir)
-                .expect("source file must be under the source directory");
-            if EXCLUDED_TRANSPORT_MODULES
-                .iter()
-                .any(|excluded| relative == Path::new(excluded))
-            {
-                continue;
-            }
             files.push(path);
         }
     }
@@ -1242,7 +1448,7 @@ fn collect_rust_files(directory: &Path, src_dir: &Path, files: &mut Vec<PathBuf>
 
 fn comparison_source_files(src_dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    collect_rust_files(src_dir, src_dir, &mut files);
+    collect_rust_files(src_dir, &mut files);
     files.sort();
     files
 }
@@ -1305,9 +1511,7 @@ fn static_process_launch_check_ignores_threads_comments_and_strings() {
     }
 }
 
-#[test]
-fn comparison_path_modules_contain_no_process_launch_call() {
-    let _serial = SerialGuard::acquire();
+fn assert_comparison_path_has_no_process_launch() {
     let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let files = comparison_source_files(&source_dir);
     assert!(
@@ -1332,15 +1536,6 @@ fn comparison_path_modules_contain_no_process_launch_call() {
             "comparison path module {required} must be scanned; scanned: {relative_files:?}"
         );
     }
-    for excluded in EXCLUDED_TRANSPORT_MODULES {
-        assert!(
-            !relative_files
-                .iter()
-                .any(|file| file == Path::new(excluded)),
-            "transport module {excluded} must be excluded from the static check"
-        );
-    }
-
     if let Some((file, construct)) = find_process_launch(&files) {
         let relative = file.strip_prefix(&source_dir).unwrap_or(&file);
         panic!(
@@ -1348,6 +1543,12 @@ fn comparison_path_modules_contain_no_process_launch_call() {
             relative.display()
         );
     }
+}
+
+#[test]
+fn comparison_path_modules_contain_no_process_launch_call() {
+    let _serial = SerialGuard::acquire();
+    assert_comparison_path_has_no_process_launch();
 }
 
 #[test]
@@ -1360,32 +1561,50 @@ fn static_check_rejects_process_launch_in_any_comparison_path_module() {
     for module in REQUIRED_COMPARISON_PATH_MODULES {
         fs::write(src_dir.join(module), "pub fn safe() {}\n").expect("write safe module");
     }
-    // Transports are excluded because clap's `Command` enum and tokio's
-    // `spawn_blocking` would otherwise produce false positives.
+    // Safe clap enum variants and tokio's blocking pool helper are not
+    // process launches and must not produce false positives in any module.
     fs::write(
         src_dir.join("cli.rs"),
-        "enum Command { Status }\npub fn ignored() { let _ = std::process::Command::new(\"sh\"); }\n",
+        "enum Command { Status, Profiles, Serve }\npub fn dispatch() { let _ = Command::Status; }\n",
     )
-    .expect("write ignored cli module");
+    .expect("write safe cli module");
     fs::write(
         src_dir.join("mcp.rs"),
-        "fn ignored() { let _ = tokio::task::spawn_blocking(|| {}); let _ = std::process::Command::new(\"sh\"); }\n",
+        "fn blocking() { let _ = tokio::task::spawn_blocking(|| {}); }\n",
     )
-    .expect("write ignored mcp module");
+    .expect("write safe mcp module");
 
     let files = comparison_source_files(&src_dir);
     assert!(
         find_process_launch(&files).is_none(),
-        "excluded transport modules and safe comparison modules must not match"
+        "safe comparison path modules must not match"
     );
 
     let constructs = [
-        "let _ = std::process::Command::new(\"sh\");",
-        "unsafe { let _ = libc::posix_spawn(std::ptr::null(), std::ptr::null()); }",
+        (
+            "let _ = std::process::Command::new(\"sh\");",
+            "std::process::Command",
+        ),
+        ("unsafe { let _ = libc::fork(); }", "libc::fork"),
+        (
+            "unsafe { let _ = libc::posix_spawn(std::ptr::null(), std::ptr::null()); }",
+            "posix_spawn",
+        ),
     ];
-    for module in REQUIRED_COMPARISON_PATH_MODULES {
+    let mut modules: Vec<String> = REQUIRED_COMPARISON_PATH_MODULES
+        .iter()
+        .map(|module| module.to_string())
+        .collect();
+    modules.push("comparison/extra.rs".to_string());
+    let nested_dir = src_dir.join("comparison");
+    fs::create_dir_all(&nested_dir).expect("create nested comparison module directory");
+    fs::write(nested_dir.join("extra.rs"), "pub fn safe() {}\n")
+        .expect("write safe nested comparison module");
+
+    for module in &modules {
         let path = src_dir.join(module);
-        for construct in constructs {
+        let original = fs::read_to_string(&path).expect("read safe module");
+        for (construct, expected) in constructs {
             fs::write(&path, format!("pub fn injected() {{ {construct} }}\n"))
                 .expect("write injected module");
             let files = comparison_source_files(&src_dir);
@@ -1396,24 +1615,20 @@ fn static_check_rejects_process_launch_in_any_comparison_path_module() {
                 found, path,
                 "detected process launch must come from injected module {module}"
             );
-            assert!(
-                !detected.is_empty(),
+            assert_eq!(
+                detected, expected,
                 "detected construct name must be reported for {module}"
             );
         }
-        fs::write(&path, "pub fn safe() {}\n").expect("restore safe module");
+        fs::write(&path, &original).expect("restore safe module");
     }
 
-    let nested_dir = src_dir.join("comparison");
-    fs::create_dir_all(&nested_dir).expect("create nested comparison module directory");
-    let nested = nested_dir.join("extra.rs");
-    fs::write(
-        &nested,
-        "pub fn injected() { let _ = std::process::Command::new(\"sh\"); }\n",
-    )
-    .expect("write injected nested module");
-    let files = comparison_source_files(&src_dir);
-    let (found, _) =
-        find_process_launch(&files).expect("process launch in nested comparison module must fail");
-    assert_eq!(found, nested, "nested comparison modules must be scanned");
+    assert!(
+        find_process_launch(&comparison_source_files(&src_dir)).is_none(),
+        "restored safe modules must not match"
+    );
+
+    // The real source scan still finds zero process-launch calls with the CLI
+    // and MCP modules included.
+    assert_comparison_path_has_no_process_launch();
 }

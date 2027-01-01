@@ -128,30 +128,33 @@ impl RecordingCollaborators {
         self.observed.load(Ordering::SeqCst)
     }
 
+    /// Report a prohibited printer collaborator call without polling.
+    pub fn violation(&self) -> Option<String> {
+        let created = self.created();
+        if created != 0 {
+            return Some(format!(
+                "printer client factory was called {created} time(s)"
+            ));
+        }
+        let status_calls = self.status_calls();
+        if status_calls != 0 {
+            return Some(format!(
+                "printer status was requested {status_calls} time(s)"
+            ));
+        }
+        let observed = self.observed();
+        if observed != 0 {
+            return Some(format!(
+                "printer status observer was notified {observed} time(s)"
+            ));
+        }
+        None
+    }
+
     /// Poll for the settle grace, then assert no printer collaborator was
     /// called.
     pub fn assert_silent(&self, context: &str) {
-        assert_no_side_effects(context, || {
-            let created = self.created();
-            if created != 0 {
-                return Some(format!(
-                    "printer client factory was called {created} time(s)"
-                ));
-            }
-            let status_calls = self.status_calls();
-            if status_calls != 0 {
-                return Some(format!(
-                    "printer status was requested {status_calls} time(s)"
-                ));
-            }
-            let observed = self.observed();
-            if observed != 0 {
-                return Some(format!(
-                    "printer status observer was notified {observed} time(s)"
-                ));
-            }
-            None
-        });
+        assert_no_side_effects(context, || self.violation());
     }
 }
 
