@@ -8,12 +8,15 @@ use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::box_status::{self, BoxStatus};
 use crate::config::PrinterConfig;
 use crate::model::{Error, PrinterStatus, Readiness};
 
 const SERVER_INFO_PATH: &str = "/server/info";
 const OBJECT_LIST_PATH: &str = "/printer/objects/list";
 const QUERY_PATH: &str = "/printer/objects/query";
+const BOX_OBJECT: &str = "box_extras";
+const BOX_FIELDS: [&str; 3] = ["boxes", "loaded_slot", "auto_refill"];
 
 /// Objects whose fields are mapped into [`PrinterStatus`], in query order.
 const SUPPORTED_OBJECTS: [&str; 4] = ["print_stats", "virtual_sdcard", "extruder", "heater_bed"];
@@ -140,6 +143,27 @@ impl MoonrakerClient {
             chamber_temperature: chamber_object
                 .and_then(|object| field_f64(&statuses, object, "temperature")),
         })
+    }
+
+    /// Read QIDI Box telemetry when `box_extras` is advertised.
+    ///
+    /// Not-ready printers and printers without the `box_extras` object return
+    /// the default unsupported status without querying the object.
+    pub fn box_status(&self) -> Result<BoxStatus, Error> {
+        let deadline = Instant::now() + self.timeout;
+        let server = self.fetch_server_info(deadline)?;
+        if server.readiness != Readiness::Ready {
+            return Ok(BoxStatus::default());
+        }
+
+        let discovered = self.fetch_objects(deadline)?;
+        if !discovered.iter().any(|object| object == BOX_OBJECT) {
+            return Ok(BoxStatus::default());
+        }
+
+        let path = format!("{QUERY_PATH}?{BOX_OBJECT}={}", BOX_FIELDS.join(","));
+        let statuses = self.fetch_statuses(&path, deadline)?;
+        Ok(box_status::parse(&Value::Object(statuses)))
     }
 
     fn fetch_server_info(&self, deadline: Instant) -> Result<ServerInfo, Error> {

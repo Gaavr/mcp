@@ -21,6 +21,7 @@ use crate::model::{ComparisonRequest, ComparisonResult, Error};
 use crate::services::{Composition, PrinterCollaborators, Services};
 
 const PRINTER_STATUS_TOOL: &str = "printer_status";
+const BOX_STATUS_TOOL: &str = "box_status";
 const PROFILES_LIST_TOOL: &str = "profiles_list";
 const PROFILES_COMPARE_TOOL: &str = "profiles_compare";
 
@@ -81,6 +82,7 @@ fn comparison_schema() -> Arc<JsonObject> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolName {
     PrinterStatus,
+    BoxStatus,
     ProfilesList,
     ProfilesCompare,
 }
@@ -89,6 +91,7 @@ impl ToolName {
     fn parse(name: &str) -> Option<Self> {
         match name {
             PRINTER_STATUS_TOOL => Some(Self::PrinterStatus),
+            BOX_STATUS_TOOL => Some(Self::BoxStatus),
             PROFILES_LIST_TOOL => Some(Self::ProfilesList),
             PROFILES_COMPARE_TOOL => Some(Self::ProfilesCompare),
             _ => None,
@@ -100,6 +103,11 @@ impl ToolName {
             Self::PrinterStatus => Tool::new(
                 PRINTER_STATUS_TOOL,
                 "Read the configured printer status.",
+                no_argument_schema(),
+            ),
+            Self::BoxStatus => Tool::new(
+                BOX_STATUS_TOOL,
+                "Read QIDI Box telemetry from the configured printer.",
                 no_argument_schema(),
             ),
             Self::ProfilesList => Tool::new(
@@ -168,6 +176,14 @@ impl QidiMcpServer {
                 });
                 tool_result_from_payload(payload)
             }
+            ToolName::BoxStatus => {
+                let payload = services.box_status().and_then(|status| {
+                    serde_json::to_value(status).map_err(|_| Error::Internal {
+                        message: "could not serialize QIDI Box status".to_string(),
+                    })
+                });
+                tool_result_from_payload(payload)
+            }
             ToolName::ProfilesList => {
                 let payload = services.profiles_list().and_then(|list| {
                     serde_json::to_value(list).map_err(|_| Error::Internal {
@@ -225,6 +241,7 @@ impl ServerHandler for QidiMcpServer {
         reject_cursor(request.as_ref())?;
         Ok(ListToolsResult::with_all_items(vec![
             ToolName::PrinterStatus.tool(),
+            ToolName::BoxStatus.tool(),
             ToolName::ProfilesList.tool(),
             ToolName::ProfilesCompare.tool(),
         ]))

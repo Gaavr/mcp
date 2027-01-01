@@ -4,7 +4,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::box_status::BoxStatus;
 use crate::comparison::handle_comparison;
+use crate::doctor::{DoctorReport, DoctorSection, DoctorStatus, diagnose};
 use crate::mcp::serve_stdio;
 use crate::model::{
     ComparisonRequest, ComparisonResult, DifferenceSide, DifferenceState, Error, PresetKind,
@@ -30,10 +32,29 @@ pub struct Cli {
 enum Command {
     /// Print the configured printer status.
     Status(StatusArgs),
+    /// Print the configured printer's QIDI Box telemetry.
+    Box(StatusArgs),
     /// Inspect local slicer profiles without connecting to a printer.
     Profiles(ProfilesArgs),
+    /// Report offline configuration diagnostics without contacting a printer.
+    Doctor(DoctorArgs),
     /// Serve the read-only MCP interface over stdio.
     Serve(ServeArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct DoctorArgs {
+    /// Path to the local TOML configuration file.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
+    /// Shortcut for `--format json`.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -197,15 +218,30 @@ pub struct ProfilesCompareInput {
     pub format: OutputFormat,
 }
 
+/// Protocol input for the in-process `qidic doctor` entry point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorInput {
+    pub config_path: PathBuf,
+    pub format: OutputFormat,
+}
+
+impl From<&DoctorInput> for DoctorInput {
+    fn from(input: &DoctorInput) -> Self {
+        input.clone()
+    }
+}
+
 /// Run the parsed command-line interface.
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Status(args)) => run_status(args),
+        Some(Command::Box(args)) => run_box(args),
         Some(Command::Profiles(args)) => match args.command {
             ProfilesCommand::List(args) => run_profiles_list(args),
             ProfilesCommand::Compare(args) => run_profiles_compare(args),
         },
+        Some(Command::Doctor(args)) => run_doctor(args),
         Some(Command::Serve(args)) => run_serve(args),
         None => ExitCode::SUCCESS,
     }
@@ -234,6 +270,86 @@ fn run_serve(args: ServeArgs) -> ExitCode {
     }
 }
 
+fn run_doctor(args: DoctorArgs) -> ExitCode {
+    let input = DoctorInput {
+        config_path: config_path(args.config),
+        format: output_format(args.format, args.json),
+    };
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut stdout = stdout.lock();
+    let mut stderr = stderr.lock();
+    doctor_entry(input, &mut stdout, &mut stderr)
+}
+
+/// In-process CLI entry point for `qidic doctor`.
+///
+/// Accepts the resolved configuration path and output format plus separate
+/// output writers instead of reading process arguments or standard streams.
+pub fn doctor_entry(
+    input: impl Into<DoctorInput>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let input = input.into();
+    let report = diagnose(input.config_path);
+    let rendered = match input.format {
+        OutputFormat::Text => format!("{}\n", render_doctor_text(&report)),
+        OutputFormat::Json => match serde_json::to_string_pretty(&report) {
+            Ok(json) => format!("{json}\n"),
+            Err(_) => {
+                let _ = writeln!(
+                    stderr,
+                    "Error [internal]: could not serialize doctor report"
+                );
+                let _ = stderr.flush();
+                return ExitCode::from(1);
+            }
+        },
+    };
+    if stdout
+        .write_all(rendered.as_bytes())
+        .and_then(|_| stdout.flush())
+        .is_err()
+    {
+        let _ = writeln!(stderr, "Error [internal]: could not write doctor output");
+        let _ = stderr.flush();
+        return ExitCode::from(1);
+    }
+    if report.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn render_doctor_text(report: &DoctorReport) -> String {
+    format!(
+        "Status: {}\nPrinter: {}\nProfiles: {}",
+        doctor_status_label(report.status),
+        doctor_section_text(&report.sections.printer),
+        doctor_section_text(&report.sections.profiles),
+    )
+}
+
+fn doctor_status_label(status: DoctorStatus) -> &'static str {
+    match status {
+        DoctorStatus::Ok => "ok",
+        DoctorStatus::Error => "error",
+    }
+}
+
+fn doctor_section_text(section: &DoctorSection) -> String {
+    match section.status {
+        DoctorStatus::Ok => "ok".to_string(),
+        DoctorStatus::Error => format!(
+            "error [{}]: {}",
+            section.error_kind.as_deref().unwrap_or("internal"),
+            section.message.as_deref().unwrap_or("")
+        ),
+    }
+}
+
 fn run_status(args: StatusArgs) -> ExitCode {
     match status_output(&args) {
         Ok(output) => {
@@ -256,6 +372,126 @@ fn status_output(args: &StatusArgs) -> Result<String, Error> {
         OutputFormat::Json => serde_json::to_string_pretty(&status).map_err(|_| Error::Internal {
             message: "could not serialize printer status".to_string(),
         }),
+    }
+}
+
+fn run_box(args: StatusArgs) -> ExitCode {
+    match box_output(&args) {
+        Ok(output) => {
+            println!("{output}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Error [{}]: {error}", error.kind());
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn box_output(args: &StatusArgs) -> Result<String, Error> {
+    let services = Services::local(config_path(args.config.clone()));
+    let status = services.box_status()?;
+
+    match output_format(args.format, args.json) {
+        OutputFormat::Text => Ok(render_box_text(&status)),
+        OutputFormat::Json => serde_json::to_string_pretty(&status).map_err(|_| Error::Internal {
+            message: "could not serialize box status".to_string(),
+        }),
+    }
+}
+
+fn render_box_text(status: &BoxStatus) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("Available: {}", status.available));
+    lines.push(format!(
+        "Loaded slot: {}",
+        format_optional_number(status.loaded_slot)
+    ));
+    lines.push(format!(
+        "Auto refill: {}",
+        format_auto_refill(status.auto_refill.as_deref())
+    ));
+    lines.push(format!("Boxes: {}", status.boxes.len()));
+
+    for box_info in &status.boxes {
+        lines.push(format!(
+            "Box {}: {}",
+            box_info.index,
+            box_online_label(box_info.online)
+        ));
+        lines.push(format!(
+            "  Temperature: {}",
+            format_temperature(box_info.temperature)
+        ));
+        lines.push(format!(
+            "  Humidity: {}",
+            format_humidity(box_info.humidity)
+        ));
+        lines.push(format!("  Target: {}", format_temperature(box_info.target)));
+        lines.push(format!(
+            "  Dry state: {}",
+            format_optional_i64(box_info.dry_state)
+        ));
+        for slot in &box_info.slots {
+            lines.push(format!(
+                "  Slot {}: inserted={} filament_inserted={} rfid_state={} from_rfid={}",
+                slot.index,
+                format_optional_bool(slot.inserted),
+                format_optional_bool(slot.filament_inserted),
+                format_optional_i64(slot.rfid_state),
+                format_optional_bool(slot.from_rfid)
+            ));
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn box_online_label(online: Option<bool>) -> &'static str {
+    match online {
+        Some(true) => "online",
+        Some(false) => "offline",
+        None => "unknown",
+    }
+}
+
+fn format_auto_refill(slots: Option<&[u8]>) -> String {
+    match slots {
+        None => "unavailable".to_string(),
+        Some([]) => "none".to_string(),
+        Some(slots) => slots
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+fn format_humidity(value: Option<f64>) -> String {
+    match value {
+        Some(value) => format!("{} %", format_number(value)),
+        None => "unavailable".to_string(),
+    }
+}
+
+fn format_optional_number(value: Option<u8>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => "unavailable".to_string(),
+    }
+}
+
+fn format_optional_i64(value: Option<i64>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => "unavailable".to_string(),
+    }
+}
+
+fn format_optional_bool(value: Option<bool>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => "unavailable".to_string(),
     }
 }
 

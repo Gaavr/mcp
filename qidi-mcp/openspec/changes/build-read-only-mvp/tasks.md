@@ -32,5 +32,7 @@
 ## 5. Optional device verification (after section 4, explicit owner approval)
 
 - [ ] 5.1 Record Q2 firmware version and compare read-only status with the printer display. Publish only sanitized observations.
-- [ ] 5.2 Inventory advertised Box objects and mark each field verified or unknown. Do not trigger feeding or drying.
-- [ ] 5.3 Check webcam discovery without fetching streams or images. Record availability without publishing endpoints.
+- [x] 5.2 Inventory advertised Box objects and mark each field verified or unknown. Do not trigger feeding or drying.
+- [x] 5.3 Check webcam discovery without fetching streams or images. Record availability without publishing endpoints.
+
+[Sanitized hardware observations](../../../docs/box.md#hardware-observations)
