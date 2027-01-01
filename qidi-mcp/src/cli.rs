@@ -560,3 +560,65 @@ fn render_difference_side(side: &DifferenceSide) -> String {
             .unwrap_or_else(|_| "<serialization-failed>".to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::render_comparison_text;
+    use crate::model::{
+        ComparisonDiagnostic, ComparisonResult, ComparisonSummary, DifferenceEntry, DifferenceSide,
+        DifferenceState, PresetKind, PresetOrigin, PresetReference, Slicer,
+    };
+
+    #[test]
+    fn comparison_text_places_diagnostic_lines_after_differences() {
+        let result = ComparisonResult {
+            left: PresetReference {
+                slicer: Slicer::QidiStudio,
+                kind: PresetKind::Process,
+                origin: PresetOrigin::User,
+                id: "process/example-left".to_string(),
+                name: "Example Left".to_string(),
+                slicer_version: None,
+            },
+            right: PresetReference {
+                slicer: Slicer::OrcaSlicer,
+                kind: PresetKind::Process,
+                origin: PresetOrigin::User,
+                id: "process/example-right".to_string(),
+                name: "Example Right".to_string(),
+                slicer_version: None,
+            },
+            differences: vec![DifferenceEntry {
+                path: vec!["layer_height".to_string()],
+                left: DifferenceSide {
+                    state: DifferenceState::Value,
+                    value: serde_json::json!(0.2),
+                },
+                right: DifferenceSide {
+                    state: DifferenceState::Value,
+                    value: serde_json::json!(0.28),
+                },
+            }],
+            summary: ComparisonSummary {
+                difference_count: 1,
+            },
+            diagnostics: vec![ComparisonDiagnostic {
+                slicer: Slicer::QidiStudio,
+                origin: PresetOrigin::User,
+                kind: PresetKind::Process,
+                id: "process/example-left".to_string(),
+                message: "synthetic diagnostic".to_string(),
+            }],
+        };
+
+        let rendered = render_comparison_text(&result);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines[2], "Differences: 1");
+        assert_eq!(lines[3], "layer_height: 0.2 -> 0.28");
+        assert_eq!(
+            lines[4],
+            "Diagnostic (QIDI Studio process user process/example-left): synthetic diagnostic"
+        );
+        assert_eq!(lines.len(), 5);
+    }
+}
