@@ -6,4 +6,6 @@ dist/
 *.numbers
 *.xlsx
 *.csv
-!test/fixtures/*
+!test/fixtures/**/*.csv
+!test/fixtures/**/*.xlsx
+!test/fixtures/**/*.numbers

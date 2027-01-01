@@ -15,9 +15,10 @@ The configuration path is resolved in this order:
 clients, pass an absolute path because the client's working directory may
 differ from the shell's.
 
-Only `/config.toml`, `.env*`, `/local/` and build outputs are ignored by git;
-a repository-root `qidic.toml` is not. Keep a configuration that may contain
-an API key at `config.toml` in the repository root or outside the checkout.
+`/config.toml`, `.env*`, `/local/` and build outputs are ignored by git.
+`qidic.toml` is ignored anywhere in the repository except the synthetic example
+`qidi-mcp/examples/qidic.toml`. Prefer keeping a configuration that may contain
+an API key outside the checkout.
 
 ## Structure
 

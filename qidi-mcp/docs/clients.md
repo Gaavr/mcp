@@ -19,12 +19,11 @@ Arguments to either tool are rejected with a tool error.
    cargo build --locked --release
    ```
 
-2. Create a local configuration file using `config.toml` at the repository
-   root (ignored by git) or a path outside the checkout, such as
-   `/absolute/path/to/qidic.toml`. Do not place `qidic.toml` at the repository
-   root: it is not ignored and could be committed with an API key. The
-   repository ignores `/config.toml`, `.env*` and `/local/`. See
-   [configuration](configuration.md).
+2. Create a local configuration file, preferably outside the checkout, such as
+   `/absolute/path/to/qidic.toml`. Inside the repository, `qidic.toml` is
+   ignored by git at any path except the synthetic example
+   `qidi-mcp/examples/qidic.toml`; `/config.toml`, `.env*` and `/local/` are
+   ignored too. See [configuration](configuration.md).
 3. Check the binary with the configuration before connecting a client:
 
    ```sh
