@@ -22,24 +22,67 @@ use crate::services::{Composition, PrinterCollaborators, Services};
 
 const PRINTER_STATUS_TOOL: &str = "printer_status";
 const PROFILES_LIST_TOOL: &str = "profiles_list";
+const PROFILES_COMPARE_TOOL: &str = "profiles_compare";
+
+fn schema_object(value: serde_json::Value) -> Arc<JsonObject> {
+    Arc::new(
+        value
+            .as_object()
+            .expect("tool schema is a JSON object")
+            .clone(),
+    )
+}
 
 fn no_argument_schema() -> Arc<JsonObject> {
-    Arc::new(
-        json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-        })
-        .as_object()
-        .expect("no-argument schema is a JSON object")
-        .clone(),
-    )
+    schema_object(json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    }))
+}
+
+fn selector_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "slicer": {
+                "type": "string",
+                "enum": ["qidi_studio", "orca_slicer"]
+            },
+            "kind": {
+                "type": "string",
+                "enum": ["machine", "process", "filament"]
+            },
+            "origin": {
+                "type": "string",
+                "enum": ["bundled", "user"]
+            },
+            "id": {
+                "type": "string"
+            }
+        },
+        "required": ["slicer", "kind", "id"],
+        "additionalProperties": false
+    })
+}
+
+fn comparison_schema() -> Arc<JsonObject> {
+    schema_object(json!({
+        "type": "object",
+        "properties": {
+            "left": selector_schema(),
+            "right": selector_schema()
+        },
+        "required": ["left", "right"],
+        "additionalProperties": false
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolName {
     PrinterStatus,
     ProfilesList,
+    ProfilesCompare,
 }
 
 impl ToolName {
@@ -47,6 +90,7 @@ impl ToolName {
         match name {
             PRINTER_STATUS_TOOL => Some(Self::PrinterStatus),
             PROFILES_LIST_TOOL => Some(Self::ProfilesList),
+            PROFILES_COMPARE_TOOL => Some(Self::ProfilesCompare),
             _ => None,
         }
     }
@@ -63,6 +107,11 @@ impl ToolName {
                 "List local QIDI Studio and OrcaSlicer profiles.",
                 no_argument_schema(),
             ),
+            Self::ProfilesCompare => Tool::new(
+                PROFILES_COMPARE_TOOL,
+                "Compare two explicitly selected local QIDI Studio or OrcaSlicer presets offline.",
+                comparison_schema(),
+            ),
         }
     }
 }
@@ -75,6 +124,18 @@ fn tool_result_from_payload(payload: Result<serde_json::Value, Error>) -> CallTo
                 .unwrap_or_else(|_| json!({"kind": "internal", "message": "serialization failed"}));
             CallToolResult::structured_error(value)
         }
+    }
+}
+
+fn comparison_tool_result(outcome: ComparisonToolOutcome) -> CallToolResult {
+    match outcome {
+        ComparisonToolOutcome::Comparison(result) => {
+            let payload = serde_json::to_value(result).map_err(|_| Error::Internal {
+                message: "could not serialize profile comparison".to_string(),
+            });
+            tool_result_from_payload(payload)
+        }
+        ComparisonToolOutcome::Error(error) => tool_result_from_payload(Err(error)),
     }
 }
 
@@ -92,23 +153,57 @@ impl QidiMcpServer {
         &self.services
     }
 
-    async fn call(&self, tool: ToolName) -> Result<CallToolResult, ErrorData> {
+    async fn call(
+        &self,
+        tool: ToolName,
+        input: serde_json::Value,
+    ) -> Result<CallToolResult, ErrorData> {
         let services = self.services.clone();
-        let payload = tokio::task::spawn_blocking(move || match tool {
-            ToolName::PrinterStatus => services.printer_status().and_then(|status| {
-                serde_json::to_value(status).map_err(|_| Error::Internal {
-                    message: "could not serialize printer status".to_string(),
-                })
-            }),
-            ToolName::ProfilesList => services.profiles_list().and_then(|list| {
-                serde_json::to_value(list).map_err(|_| Error::Internal {
-                    message: "could not serialize profile listing".to_string(),
-                })
-            }),
+        let result = tokio::task::spawn_blocking(move || match tool {
+            ToolName::PrinterStatus => {
+                let payload = services.printer_status().and_then(|status| {
+                    serde_json::to_value(status).map_err(|_| Error::Internal {
+                        message: "could not serialize printer status".to_string(),
+                    })
+                });
+                tool_result_from_payload(payload)
+            }
+            ToolName::ProfilesList => {
+                let payload = services.profiles_list().and_then(|list| {
+                    serde_json::to_value(list).map_err(|_| Error::Internal {
+                        message: "could not serialize profile listing".to_string(),
+                    })
+                });
+                tool_result_from_payload(payload)
+            }
+            ToolName::ProfilesCompare => {
+                let outcome =
+                    if let Some((config_path, collaborators)) = services.comparison_entry() {
+                        let mut output = Vec::new();
+                        match profiles_compare_tool_entry(
+                            &input,
+                            config_path,
+                            collaborators.clone(),
+                            &mut output,
+                        ) {
+                            Ok(outcome) => outcome,
+                            Err(error) => ComparisonToolOutcome::Error(error),
+                        }
+                    } else {
+                        match decode_comparison_request(&input) {
+                            Ok(request) => match services.profiles_compare(&request) {
+                                Ok(result) => ComparisonToolOutcome::Comparison(result),
+                                Err(error) => ComparisonToolOutcome::Error(error),
+                            },
+                            Err(error) => ComparisonToolOutcome::Error(error),
+                        }
+                    };
+                comparison_tool_result(outcome)
+            }
         })
         .await
         .map_err(|_| ErrorData::internal_error("tool execution failed", None))?;
-        Ok(tool_result_from_payload(payload))
+        Ok(result)
     }
 }
 
@@ -131,6 +226,7 @@ impl ServerHandler for QidiMcpServer {
         Ok(ListToolsResult::with_all_items(vec![
             ToolName::PrinterStatus.tool(),
             ToolName::ProfilesList.tool(),
+            ToolName::ProfilesCompare.tool(),
         ]))
     }
 
@@ -142,6 +238,10 @@ impl ServerHandler for QidiMcpServer {
         let name = request.name.as_ref();
         let tool = ToolName::parse(name)
             .ok_or_else(|| ErrorData::invalid_params("tool not found", None))?;
+        if tool == ToolName::ProfilesCompare {
+            let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
+            return Ok(self.call(tool, input).await?.into());
+        }
         if let Some(arguments) = request.arguments.as_ref()
             && !arguments.is_empty()
         {
@@ -150,7 +250,7 @@ impl ServerHandler for QidiMcpServer {
             ))])
             .into());
         }
-        Ok(self.call(tool).await?.into())
+        Ok(self.call(tool, serde_json::Value::Null).await?.into())
     }
 }
 

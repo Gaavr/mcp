@@ -1,15 +1,19 @@
 # MCP client setup: Codex and OpenCode
 
 `qidic serve` speaks MCP over stdio. stdout carries protocol messages only;
-startup and error diagnostics go to stderr. The server exposes two tools that
-take no arguments:
+startup and error diagnostics go to stderr. The server exposes three tools:
 
 - `printer_status` returns the same typed status as `qidic status --json`.
 - `profiles_list` returns the same profile listing as
   `qidic profiles list --json`.
+- `profiles_compare` compares two explicitly selected local presets offline
+  and returns the same typed result as `qidic profiles compare --json`.
 
-MCP callers cannot supply URLs, paths, commands or any other arguments.
-Arguments to either tool are rejected with a tool error.
+`printer_status` and `profiles_list` take no arguments; any argument is
+rejected with a tool error. `profiles_compare` accepts only `left` and `right`
+selectors with `slicer`, `kind`, optional `origin` and `id`. MCP callers
+cannot supply profile roots, paths, URLs, commands or configuration overrides;
+unknown fields are rejected with a tool error before any file access.
 
 ## Before configuring a client
 
@@ -46,8 +50,9 @@ args = ["serve", "--config", "/absolute/path/to/qidic.toml"]
 
 The same snippet is available as [examples/codex.toml](../examples/codex.toml).
 Restart Codex after editing the file, then confirm that `qidic` is listed and
-that its two tools appear. If your Codex version asks for approval per tool,
-allow `printer_status` and `profiles_list`; no other tools are registered.
+that its three tools appear. If your Codex version asks for approval per tool,
+allow `printer_status`, `profiles_list` and `profiles_compare`; no other tools
+are registered.
 
 To check the server without Codex, send an MCP `initialize` request on stdin
 and close stdin; the process exits cleanly on EOF:
@@ -86,7 +91,7 @@ Add a local MCP entry to `~/.config/opencode/opencode.json` (or your
 The same snippet is available as [examples/opencode.json](../examples/opencode.json).
 Merge the `mcp` object into an existing configuration instead of overwriting
 other entries. Restart OpenCode, then check that the `qidic` MCP server shows
-`printer_status` and `profiles_list`.
+`printer_status`, `profiles_list` and `profiles_compare`.
 
 ## Privacy and read-only behavior
 

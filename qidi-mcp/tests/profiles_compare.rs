@@ -1,18 +1,22 @@
-//! CLI integration tests for `qidic profiles compare`.
+//! CLI and MCP integration tests for offline profile comparison.
 //!
 //! Every test copies the checked-in shared fixture set unchanged into its own
 //! temporary directory, copies the checked-in configuration template into its
 //! own temporary configuration location and rewrites only its root path
-//! fields. Child processes run with a synthetic `HOME` and `XDG_CONFIG_HOME`
-//! inside that temporary directory.
+//! fields. CLI and MCP child processes run with a synthetic `HOME` and
+//! `XDG_CONFIG_HOME` inside that temporary directory.
 
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use qidi_mcp::config::ConfigFile;
 use serde_json::{Value, json};
@@ -830,4 +834,391 @@ fn invalid_synthetic_configuration_exits_nonzero() {
     fixture.assert_clean_output(&stderr, "invalid profile config stderr");
     assert!(stderr.starts_with("Error [invalid_profile_config]:"));
     assert!(stderr.contains("profiles configuration has invalid or unknown fields"));
+}
+
+const MCP_PROTOCOL_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct McpClient {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<Result<String, String>>,
+    stderr: Option<thread::JoinHandle<String>>,
+    next_id: u64,
+}
+
+impl McpClient {
+    fn start(fixture: &SharedFixtureCopy, config_path: &Path) -> Self {
+        let mut child = fixture
+            .qidic()
+            .args(["serve", "--config"])
+            .arg(config_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn qidic serve as a child process");
+        let stdin = child.stdin.take().expect("MCP stdin");
+        let stdout = child.stdout.take().expect("MCP stdout");
+        let stderr = child.stderr.take().expect("MCP stderr");
+
+        let stderr_handle = thread::spawn(move || {
+            let mut text = String::new();
+            let mut reader = BufReader::new(stderr);
+            let _ = reader.read_to_string(&mut text);
+            text
+        });
+
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                match line {
+                    Ok(line) => {
+                        if sender.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut client = Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            lines: receiver,
+            stderr: Some(stderr_handle),
+            next_id: 1,
+        };
+
+        let (initialize, _) = client.request(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "qidi-mcp-compare-test", "version": "0.1.0"}
+            }
+        }));
+        assert_eq!(initialize["id"], 1);
+        assert_eq!(initialize["result"]["protocolVersion"], "2025-11-25");
+        client.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        client.next_id = 2;
+        client
+    }
+
+    fn send(&mut self, message: Value) {
+        let stdin = self.stdin.as_mut().expect("MCP stdin open");
+        writeln!(stdin, "{message}").expect("write MCP message");
+        stdin.flush().expect("flush MCP message");
+    }
+
+    fn request(&mut self, message: Value) -> (Value, String) {
+        let expected_id = message["id"].clone();
+        self.send(message);
+        let deadline = Instant::now() + MCP_PROTOCOL_TIMEOUT;
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO);
+            match self.lines.recv_timeout(remaining) {
+                Ok(Ok(line)) => {
+                    let value: Value = serde_json::from_str(line.trim_end())
+                        .unwrap_or_else(|error| panic!("non-protocol MCP line {line:?}: {error}"));
+                    if value.get("id") == Some(&expected_id) {
+                        return (value, line);
+                    }
+                }
+                Ok(Err(error)) => panic!("read MCP stdout: {error}"),
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("timed out waiting for MCP response id {expected_id}")
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("MCP server closed before responding to id {expected_id}")
+                }
+            }
+        }
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> (Value, String) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (response, raw) = self.request(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }));
+        assert!(
+            response.get("error").is_none(),
+            "unexpected MCP protocol error: {response}"
+        );
+        (response, raw)
+    }
+
+    fn stop(mut self) -> String {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + MCP_PROTOCOL_TIMEOUT;
+        loop {
+            if let Some(status) = self
+                .child
+                .as_mut()
+                .expect("MCP child running")
+                .try_wait()
+                .expect("poll MCP server")
+            {
+                assert!(status.success(), "MCP server exited with {status:?}");
+                self.child.take();
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "MCP server did not exit after stdin closed"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let stderr = self
+            .stderr
+            .take()
+            .expect("stderr handle")
+            .join()
+            .expect("join MCP stderr reader");
+        assert!(
+            stderr.contains("serving MCP over stdio"),
+            "expected startup diagnostic on stderr: {stderr:?}"
+        );
+        stderr
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stderr.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn selector_value(selector: SelectorSpec) -> Value {
+    let mut value = json!({
+        "slicer": selector.slicer,
+        "kind": selector.kind,
+        "id": selector.id
+    });
+    if let Some(origin) = selector.origin {
+        value["origin"] = json!(origin);
+    }
+    value
+}
+
+fn comparison_arguments(left: SelectorSpec, right: SelectorSpec) -> Value {
+    json!({
+        "left": selector_value(left),
+        "right": selector_value(right)
+    })
+}
+
+fn assert_structured_tool_result(response: &Value, expected: &Value) {
+    assert!(
+        response.get("error").is_none(),
+        "unexpected JSON-RPC error: {response}"
+    );
+    let result = response["result"].as_object().expect("tool result object");
+    assert_eq!(result["isError"], false);
+    assert_eq!(&result["structuredContent"], expected);
+    let content = result["content"].as_array().expect("tool content array");
+    assert_eq!(content.len(), 1);
+    let text = content[0]["text"].as_str().expect("tool text content");
+    let decoded: Value = serde_json::from_str(text).expect("tool text JSON");
+    assert_eq!(&decoded, expected);
+}
+
+#[test]
+fn mcp_profiles_compare_returns_shared_fixture_differences_without_sentinels() {
+    let fixture = SharedFixtureCopy::new("mcp-differences");
+    let mut mcp = McpClient::start(&fixture, &fixture.config_path);
+
+    let (list_response, list_raw) = mcp.request(json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/list",
+        "params": {}
+    }));
+    let tools = list_response["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let compare_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("profiles_compare"))
+        .expect("profiles_compare must be discovered over stdio");
+    let schema = compare_tool["inputSchema"]
+        .as_object()
+        .expect("profiles_compare input schema");
+    assert_eq!(
+        schema.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        ["additionalProperties", "properties", "required", "type"]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    );
+    assert_eq!(
+        schema["properties"]
+            .as_object()
+            .expect("schema properties")
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        ["left", "right"].into_iter().collect::<BTreeSet<_>>()
+    );
+    assert_eq!(schema["additionalProperties"], false);
+    fixture.assert_clean_output(&list_raw, "MCP tools/list response");
+
+    for case in &DIFFERENCES_CASES {
+        let (response, raw) = mcp.call_tool(
+            "profiles_compare",
+            comparison_arguments(case.left, case.right),
+        );
+        fixture.assert_clean_output(&raw, &format!("{} MCP response", case.label));
+        let structured = &response["result"]["structuredContent"];
+        assert_structured_tool_result(&response, structured);
+        assert_eq!(structured["left"]["slicer"], json!(case.left.slicer));
+        assert_eq!(structured["left"]["kind"], json!(case.left.kind));
+        assert_eq!(structured["left"]["origin"], json!(case.left.origin));
+        assert_eq!(structured["left"]["id"], json!(case.left.id));
+        assert_eq!(structured["right"]["slicer"], json!(case.right.slicer));
+        assert_eq!(structured["right"]["kind"], json!(case.right.kind));
+        assert_eq!(structured["right"]["origin"], json!(case.right.origin));
+        assert_eq!(structured["right"]["id"], json!(case.right.id));
+        let difference_paths: Vec<String> = structured["differences"]
+            .as_array()
+            .expect("differences array")
+            .iter()
+            .map(|difference| {
+                difference["path"]
+                    .as_array()
+                    .expect("path array")
+                    .iter()
+                    .map(|segment| segment.as_str().expect("path segment"))
+                    .collect::<Vec<_>>()
+                    .join(".")
+            })
+            .collect();
+        assert_eq!(
+            difference_paths,
+            case.expected_paths
+                .iter()
+                .map(|path| path.to_string())
+                .collect::<Vec<_>>(),
+            "{}: unexpected MCP difference ordering",
+            case.label
+        );
+        assert_eq!(
+            structured["summary"]["difference_count"],
+            json!(case.expected_paths.len())
+        );
+        assert!(
+            structured["diagnostics"]
+                .as_array()
+                .expect("diagnostics")
+                .is_empty()
+        );
+    }
+
+    let stderr = mcp.stop();
+    fixture.assert_clean_output(&stderr, "MCP server stderr");
+}
+
+#[test]
+fn mcp_profiles_compare_rejects_caller_supplied_locations_and_overrides() {
+    let fixture = SharedFixtureCopy::new("mcp-rejections");
+    let mut mcp = McpClient::start(&fixture, &fixture.config_path);
+    let left = DIFFERENCES_CASES[0].left;
+    let right = DIFFERENCES_CASES[0].right;
+
+    let overrides = [
+        ("root", json!("/qidi-sentinel-absolute-root/caller-root")),
+        (
+            "roots",
+            json!(["/qidi-sentinel-absolute-root/caller-roots"]),
+        ),
+        (
+            "path",
+            json!("/qidi-sentinel-absolute-root/caller-path.json"),
+        ),
+        ("url", json!("http://sentinel-config-printer.invalid:7125")),
+        ("command", json!("sentinel-command-run-slicer")),
+        (
+            "config",
+            json!("/qidi-sentinel-absolute-root/caller-config.toml"),
+        ),
+        (
+            "config_path",
+            json!("/qidi-sentinel-absolute-root/caller-config-path.toml"),
+        ),
+        (
+            "profiles",
+            json!({"qidi_studio_roots": ["/qidi-sentinel-absolute-root/caller-profiles"]}),
+        ),
+        (
+            "environment",
+            json!({"HOME": "/qidi-sentinel-absolute-root/caller-home"}),
+        ),
+    ];
+
+    for (key, value) in overrides {
+        let mut arguments = comparison_arguments(left, right);
+        arguments[key] = value.clone();
+        let (response, raw) = mcp.call_tool("profiles_compare", arguments);
+        fixture.assert_clean_output(&raw, &format!("MCP rejected override {key}"));
+        assert!(
+            !raw.contains(&value.to_string().trim_matches('"').to_string()),
+            "MCP echoed caller-supplied {key}: {raw}"
+        );
+        assert_eq!(
+            response["result"]["isError"], true,
+            "override {key} was accepted: {response}"
+        );
+        assert_eq!(
+            response["result"]["structuredContent"]["kind"],
+            json!("preset")
+        );
+        assert_eq!(
+            response["result"]["structuredContent"]["message"],
+            json!("invalid comparison request: only left and right preset selectors are accepted")
+        );
+    }
+
+    let nested_arguments = json!({
+        "left": {
+            "slicer": left.slicer,
+            "kind": left.kind,
+            "origin": left.origin,
+            "id": left.id,
+            "path": "/qidi-sentinel-absolute-root/nested-path.json"
+        },
+        "right": selector_value(right)
+    });
+    let (nested_response, nested_raw) = mcp.call_tool("profiles_compare", nested_arguments);
+    fixture.assert_clean_output(&nested_raw, "MCP rejected nested override");
+    assert_eq!(nested_response["result"]["isError"], true);
+    assert_eq!(
+        nested_response["result"]["structuredContent"]["kind"],
+        json!("preset")
+    );
+    assert!(!nested_raw.contains("nested-path.json"));
+
+    let (valid_response, valid_raw) =
+        mcp.call_tool("profiles_compare", comparison_arguments(left, right));
+    fixture.assert_clean_output(&valid_raw, "MCP valid comparison after rejections");
+    assert_eq!(valid_response["result"]["isError"], false);
+
+    let stderr = mcp.stop();
+    fixture.assert_clean_output(&stderr, "MCP server stderr");
 }

@@ -160,7 +160,7 @@ impl Composition {
     /// Construct all read-only services, keeping printer and profile sections
     /// independent.
     pub fn services(&self) -> Services {
-        Services::with_comparison(
+        Services::with_comparison_entry(
             LocalPrinterStatus {
                 config: self.config.clone(),
                 factory: Arc::clone(&self.collaborators.factory),
@@ -170,8 +170,18 @@ impl Composition {
                 config: self.config.clone(),
             },
             self.comparison_service(),
+            ComparisonEntry {
+                config_path: self.config.path().to_path_buf(),
+                collaborators: self.collaborators.clone(),
+            },
         )
     }
+}
+
+#[derive(Clone)]
+struct ComparisonEntry {
+    config_path: PathBuf,
+    collaborators: PrinterCollaborators,
 }
 
 /// Services injected into a transport.
@@ -180,6 +190,7 @@ pub struct Services {
     printer_status: Arc<dyn PrinterStatusService>,
     profile_list: Arc<dyn ProfileListService>,
     comparison: Arc<dyn ProfileComparison>,
+    comparison_entry: Option<ComparisonEntry>,
 }
 
 impl Services {
@@ -201,6 +212,26 @@ impl Services {
             printer_status: Arc::new(printer_status),
             profile_list: Arc::new(profile_list),
             comparison: Arc::new(comparison),
+            comparison_entry: None,
+        }
+    }
+
+    fn with_comparison_entry<P, L, C>(
+        printer_status: P,
+        profile_list: L,
+        comparison: C,
+        entry: ComparisonEntry,
+    ) -> Self
+    where
+        P: PrinterStatusService + 'static,
+        L: ProfileListService + 'static,
+        C: ProfileComparison + 'static,
+    {
+        Self {
+            printer_status: Arc::new(printer_status),
+            profile_list: Arc::new(profile_list),
+            comparison: Arc::new(comparison),
+            comparison_entry: Some(entry),
         }
     }
 
@@ -227,6 +258,12 @@ impl Services {
 
     pub fn comparison_service(&self) -> &dyn ProfileComparison {
         self.comparison.as_ref()
+    }
+
+    pub(crate) fn comparison_entry(&self) -> Option<(&Path, &PrinterCollaborators)> {
+        self.comparison_entry
+            .as_ref()
+            .map(|entry| (entry.config_path.as_path(), &entry.collaborators))
     }
 }
 

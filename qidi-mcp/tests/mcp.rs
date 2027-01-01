@@ -456,6 +456,61 @@ async fn tools_list_exposes_exact_read_only_tools() {
                         "properties": {},
                         "additionalProperties": false
                     }
+                },
+                {
+                    "name": "profiles_compare",
+                    "description": "Compare two explicitly selected local QIDI Studio or OrcaSlicer presets offline.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "left": {
+                                "type": "object",
+                                "properties": {
+                                    "slicer": {
+                                        "type": "string",
+                                        "enum": ["qidi_studio", "orca_slicer"]
+                                    },
+                                    "kind": {
+                                        "type": "string",
+                                        "enum": ["machine", "process", "filament"]
+                                    },
+                                    "origin": {
+                                        "type": "string",
+                                        "enum": ["bundled", "user"]
+                                    },
+                                    "id": {
+                                        "type": "string"
+                                    }
+                                },
+                                "required": ["slicer", "kind", "id"],
+                                "additionalProperties": false
+                            },
+                            "right": {
+                                "type": "object",
+                                "properties": {
+                                    "slicer": {
+                                        "type": "string",
+                                        "enum": ["qidi_studio", "orca_slicer"]
+                                    },
+                                    "kind": {
+                                        "type": "string",
+                                        "enum": ["machine", "process", "filament"]
+                                    },
+                                    "origin": {
+                                        "type": "string",
+                                        "enum": ["bundled", "user"]
+                                    },
+                                    "id": {
+                                        "type": "string"
+                                    }
+                                },
+                                "required": ["slicer", "kind", "id"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "required": ["left", "right"],
+                        "additionalProperties": false
+                    }
                 }
             ]
         })
@@ -640,6 +695,116 @@ async fn tools_reject_caller_supplied_urls_paths_and_commands() {
     .await;
     assert_eq!(unknown["error"]["code"], -32602);
     assert_eq!(unknown["error"]["message"], "tool not found");
+
+    stop_server(writer, reader, task).await;
+}
+
+#[tokio::test]
+async fn profiles_compare_rejects_caller_supplied_locations_without_running_comparison() {
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    let profile_calls = Arc::new(AtomicUsize::new(0));
+    let services = Services::new(
+        CountingPrinterStatus {
+            calls: Arc::clone(&status_calls),
+        },
+        CountingProfileList {
+            calls: Arc::clone(&profile_calls),
+        },
+    );
+    let (mut writer, mut reader, task) = start_injected_server(services).await;
+
+    let left = json!({
+        "slicer": "qidi_studio",
+        "kind": "process",
+        "origin": "user",
+        "id": "process/left"
+    });
+    let right = json!({
+        "slicer": "orca_slicer",
+        "kind": "process",
+        "origin": "user",
+        "id": "process/right"
+    });
+    let overrides = [
+        ("root", json!("/tmp/caller-root")),
+        ("roots", json!(["/tmp/caller-roots"])),
+        ("path", json!("/tmp/caller-path.json")),
+        ("url", json!("http://192.0.2.1:7125")),
+        ("command", json!("systemctl restart moonraker")),
+        ("config", json!("/tmp/caller-config.toml")),
+        ("config_path", json!("/tmp/caller-config-path.toml")),
+        (
+            "profiles",
+            json!({"qidi_studio_roots": ["/tmp/caller-profiles"]}),
+        ),
+    ];
+    for (index, (key, value)) in overrides.iter().enumerate() {
+        let id = 2 + index as u64;
+        let mut arguments = json!({"left": left, "right": right});
+        arguments[*key] = value.clone();
+        let response = send_request(
+            &mut writer,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "profiles_compare", "arguments": arguments}
+            }),
+        )
+        .await;
+        assert_eq!(response["id"], id);
+        assert!(
+            response.get("error").is_none(),
+            "unexpected protocol error: {response}"
+        );
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            response["result"]["structuredContent"]["kind"],
+            json!("preset")
+        );
+        assert_eq!(
+            response["result"]["structuredContent"]["message"],
+            json!("invalid comparison request: only left and right preset selectors are accepted")
+        );
+        let raw = response.to_string();
+        let sentinel = value.to_string();
+        assert!(
+            !raw.contains(&sentinel),
+            "override value echoed back: {raw}"
+        );
+        assert_eq!(status_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(profile_calls.load(Ordering::SeqCst), 0);
+    }
+
+    let nested_override = json!({
+        "left": {
+            "slicer": "qidi_studio",
+            "kind": "process",
+            "id": "process/left",
+            "root": "/tmp/nested-root"
+        },
+        "right": right
+    });
+    let response = send_request(
+        &mut writer,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {"name": "profiles_compare", "arguments": nested_override}
+        }),
+    )
+    .await;
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(
+        response["result"]["structuredContent"]["kind"],
+        json!("preset")
+    );
+    assert!(!response.to_string().contains("/tmp/nested-root"));
+    assert_eq!(status_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(profile_calls.load(Ordering::SeqCst), 0);
 
     stop_server(writer, reader, task).await;
 }
