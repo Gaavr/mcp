@@ -1,5 +1,6 @@
 //! Shared typed models for status, presets and errors.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -118,6 +119,17 @@ pub struct ComparisonRequest {
     pub right: ProfileSelector,
 }
 
+/// Typed request for inspecting one explicitly selected preset.
+///
+/// The request carries only an existing `ProfileSelector`. Profile roots and
+/// other locations come from the local configuration file, never from
+/// protocol input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectionRequest {
+    pub selector: ProfileSelector,
+}
+
 /// Display reference for a selected preset in a comparison result.
 ///
 /// The identity is relative to the profile root and never contains an
@@ -131,6 +143,17 @@ pub struct PresetReference {
     pub name: String,
     #[serde(default)]
     pub slicer_version: Option<String>,
+}
+
+/// Result of inspecting one resolved local preset.
+///
+/// The result reuses `PresetReference` for the selected preset and carries
+/// only validated allowlisted parameters in deterministic sorted key order.
+/// Raw effective values and unlisted keys are never exposed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectionResult {
+    pub preset: PresetReference,
+    pub parameters: BTreeMap<String, Value>,
 }
 
 /// State of one side of a changed key.
