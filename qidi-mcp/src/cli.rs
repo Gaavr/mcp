@@ -8,7 +8,7 @@ use crate::comparison::handle_comparison;
 use crate::mcp::serve_stdio;
 use crate::model::{
     ComparisonRequest, ComparisonResult, DifferenceSide, DifferenceState, Error, PresetKind,
-    PresetOrigin, PrinterStatus, ProfileList, Slicer,
+    PresetOrigin, PrinterStatus, ProfileList, ProfileSelector, Slicer,
 };
 use crate::services::{Composition, PrinterCollaborators, Services};
 
@@ -68,6 +68,8 @@ struct ProfilesArgs {
 enum ProfilesCommand {
     /// List selectable local profiles for both supported slicers.
     List(ProfileListArgs),
+    /// Compare two explicitly selected local presets offline.
+    Compare(ProfileCompareArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -83,6 +85,102 @@ struct ProfileListArgs {
     /// Shortcut for `--format json`.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct ProfileCompareArgs {
+    /// Path to the local TOML configuration file.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
+    /// Shortcut for `--format json`.
+    #[arg(long)]
+    json: bool,
+
+    /// Slicer of the left preset.
+    #[arg(long, value_enum, value_name = "SLICER")]
+    left_slicer: CliSlicer,
+
+    /// Preset kind of the left preset.
+    #[arg(long, value_enum, value_name = "KIND")]
+    left_kind: CliPresetKind,
+
+    /// Optional origin of the left preset.
+    #[arg(long, value_enum, value_name = "ORIGIN")]
+    left_origin: Option<CliPresetOrigin>,
+
+    /// Relative identity of the left preset.
+    #[arg(long, value_name = "ID")]
+    left_id: String,
+
+    /// Slicer of the right preset.
+    #[arg(long, value_enum, value_name = "SLICER")]
+    right_slicer: CliSlicer,
+
+    /// Preset kind of the right preset.
+    #[arg(long, value_enum, value_name = "KIND")]
+    right_kind: CliPresetKind,
+
+    /// Optional origin of the right preset.
+    #[arg(long, value_enum, value_name = "ORIGIN")]
+    right_origin: Option<CliPresetOrigin>,
+
+    /// Relative identity of the right preset.
+    #[arg(long, value_name = "ID")]
+    right_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliSlicer {
+    #[value(name = "qidi_studio", alias = "qidi-studio")]
+    QidiStudio,
+    #[value(name = "orca_slicer", alias = "orca-slicer")]
+    OrcaSlicer,
+}
+
+impl CliSlicer {
+    fn model(self) -> Slicer {
+        match self {
+            Self::QidiStudio => Slicer::QidiStudio,
+            Self::OrcaSlicer => Slicer::OrcaSlicer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliPresetKind {
+    Machine,
+    Process,
+    Filament,
+}
+
+impl CliPresetKind {
+    fn model(self) -> PresetKind {
+        match self {
+            Self::Machine => PresetKind::Machine,
+            Self::Process => PresetKind::Process,
+            Self::Filament => PresetKind::Filament,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliPresetOrigin {
+    Bundled,
+    User,
+}
+
+impl CliPresetOrigin {
+    fn model(self) -> PresetOrigin {
+        match self {
+            Self::Bundled => PresetOrigin::Bundled,
+            Self::User => PresetOrigin::User,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -106,6 +204,7 @@ pub fn run() -> ExitCode {
         Some(Command::Status(args)) => run_status(args),
         Some(Command::Profiles(args)) => match args.command {
             ProfilesCommand::List(args) => run_profiles_list(args),
+            ProfilesCommand::Compare(args) => run_profiles_compare(args),
         },
         Some(Command::Serve(args)) => run_serve(args),
         None => ExitCode::SUCCESS,
@@ -194,6 +293,46 @@ fn run_profiles_list(args: ProfileListArgs) -> ExitCode {
 
 fn profiles_output(args: &ProfileListArgs) -> Result<ProfileList, Error> {
     Services::local(config_path(args.config.clone())).profiles_list()
+}
+
+fn run_profiles_compare(args: ProfileCompareArgs) -> ExitCode {
+    let input = profiles_compare_input(args);
+    profiles_compare_process(&input)
+}
+
+fn profiles_compare_input(args: ProfileCompareArgs) -> ProfilesCompareInput {
+    ProfilesCompareInput {
+        config_path: config_path(args.config),
+        request: ComparisonRequest {
+            left: compare_selector(
+                args.left_slicer,
+                args.left_kind,
+                args.left_origin,
+                args.left_id,
+            ),
+            right: compare_selector(
+                args.right_slicer,
+                args.right_kind,
+                args.right_origin,
+                args.right_id,
+            ),
+        },
+        format: output_format(args.format, args.json),
+    }
+}
+
+fn compare_selector(
+    slicer: CliSlicer,
+    kind: CliPresetKind,
+    origin: Option<CliPresetOrigin>,
+    id: String,
+) -> ProfileSelector {
+    ProfileSelector {
+        slicer: slicer.model(),
+        kind: kind.model(),
+        origin: origin.map(CliPresetOrigin::model),
+        id,
+    }
 }
 
 fn config_path(configured: Option<PathBuf>) -> PathBuf {
