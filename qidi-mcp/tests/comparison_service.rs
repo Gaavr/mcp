@@ -1,52 +1,24 @@
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use qidi_mcp::cli::{OutputFormat, ProfilesCompareInput, profiles_compare_entry};
 use qidi_mcp::comparison::{
     ComparisonService, LocalComparisonService, ProfileComparison, handle_comparison,
 };
-use qidi_mcp::config::PrinterConfig;
 use qidi_mcp::mcp::{ComparisonToolOutcome, profiles_compare_tool_entry};
 use qidi_mcp::model::{
     ComparisonRequest, ComparisonResult, ComparisonSummary, DifferenceEntry, DifferenceSide,
     DifferenceState, Error, PresetKind, PresetOrigin, PresetReference, PresetSummary,
-    PrinterStatus, ProfileSelector, Readiness, Slicer,
+    ProfileSelector, Readiness, Slicer,
 };
 use qidi_mcp::profiles::EffectivePreset;
-use qidi_mcp::services::{
-    Composition, PrinterClient, PrinterClientFactory, PrinterCollaborators, PrinterStatusObserver,
-};
+use qidi_mcp::services::{Composition, PrinterCollaborators};
 use serde_json::{Value, json};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "qidi-mcp-comparison-service-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp directory");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use support::{RecordingCollaborators, TempDir};
 
 fn write_json(path: &Path, value: &Value) {
     if let Some(parent) = path.parent() {
@@ -155,74 +127,6 @@ fn request_json(request: &ComparisonRequest) -> Value {
     serde_json::to_value(request).expect("serialize request")
 }
 
-struct RecordingFactory {
-    created: Arc<AtomicUsize>,
-    status_calls: Arc<AtomicUsize>,
-}
-
-impl RecordingFactory {
-    fn new(created: Arc<AtomicUsize>, status_calls: Arc<AtomicUsize>) -> Self {
-        Self {
-            created,
-            status_calls,
-        }
-    }
-}
-
-struct FakePrinterClient {
-    status_calls: Arc<AtomicUsize>,
-}
-
-impl PrinterClient for FakePrinterClient {
-    fn status(&self) -> Result<PrinterStatus, Error> {
-        self.status_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(PrinterStatus {
-            readiness: Readiness::Ready,
-            progress: Some(0.0),
-            nozzle_temperature: Some(210.0),
-            bed_temperature: Some(60.0),
-            chamber_temperature: None,
-        })
-    }
-}
-
-impl PrinterClientFactory for RecordingFactory {
-    fn create(&self, _config: &PrinterConfig) -> Result<Arc<dyn PrinterClient>, Error> {
-        self.created.fetch_add(1, Ordering::SeqCst);
-        Ok(Arc::new(FakePrinterClient {
-            status_calls: Arc::clone(&self.status_calls),
-        }))
-    }
-}
-
-struct RecordingObserver {
-    observed: Arc<AtomicUsize>,
-}
-
-impl PrinterStatusObserver for RecordingObserver {
-    fn observe(&self, _result: &Result<PrinterStatus, Error>) {
-        self.observed.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-fn recording_collaborators() -> (
-    PrinterCollaborators,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-) {
-    let created = Arc::new(AtomicUsize::new(0));
-    let status_calls = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::new(AtomicUsize::new(0));
-    let collaborators = PrinterCollaborators::new(
-        RecordingFactory::new(Arc::clone(&created), Arc::clone(&status_calls)),
-        RecordingObserver {
-            observed: Arc::clone(&observed),
-        },
-    );
-    (collaborators, created, status_calls, observed)
-}
-
 #[test]
 fn pure_comparison_service_consumes_resolved_presets_only() {
     let left = EffectivePreset {
@@ -322,7 +226,7 @@ fn pure_comparison_service_consumes_resolved_presets_only() {
 
 #[test]
 fn local_service_resolves_effective_values_from_profile_configuration() {
-    let dir = TempDir::new("local");
+    let dir = TempDir::new("comparison-service", "local");
     let fixtures = write_fixtures(dir.path(), "");
     let service = LocalComparisonService::from_config_path(&fixtures.config_path);
     let request = left_right_request();
@@ -363,7 +267,7 @@ fn local_service_resolves_effective_values_from_profile_configuration() {
 
 #[test]
 fn comparison_errors_identify_side_and_relative_preset_without_absolute_paths() {
-    let dir = TempDir::new("errors");
+    let dir = TempDir::new("comparison-service", "errors");
     let fixtures = write_fixtures(dir.path(), "");
     let service = LocalComparisonService::from_config_path(&fixtures.config_path);
 
@@ -413,19 +317,19 @@ fn comparison_errors_identify_side_and_relative_preset_without_absolute_paths() 
 
 #[test]
 fn composition_seam_defers_printer_collaborators_for_comparison() {
-    let dir = TempDir::new("composition");
+    let dir = TempDir::new("comparison-service", "composition");
     let fixtures = write_fixtures(
         dir.path(),
         "[printer]\nbase_url = \"ftp://invalid-printer\"\n",
     );
-    let (collaborators, created, status_calls, observed) = recording_collaborators();
+    let (collaborators, recorder) = RecordingCollaborators::install();
     let composition = Composition::with_collaborators(fixtures.config_path.clone(), collaborators);
 
     let service = composition.comparison_service();
     let services = composition.services();
-    assert_eq!(created.load(Ordering::SeqCst), 0);
-    assert_eq!(status_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(observed.load(Ordering::SeqCst), 0);
+    assert_eq!(recorder.created(), 0);
+    assert_eq!(recorder.status_calls(), 0);
+    assert_eq!(recorder.observed(), 0);
 
     let request = left_right_request();
     let from_service = service.compare(&request).expect("comparison succeeds");
@@ -433,46 +337,46 @@ fn composition_seam_defers_printer_collaborators_for_comparison() {
         .profiles_compare(&request)
         .expect("comparison succeeds through services");
     assert_eq!(from_service, from_services);
-    assert_eq!(created.load(Ordering::SeqCst), 0);
-    assert_eq!(status_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(observed.load(Ordering::SeqCst), 0);
+    assert_eq!(recorder.created(), 0);
+    assert_eq!(recorder.status_calls(), 0);
+    assert_eq!(recorder.observed(), 0);
 
     let status_error = services
         .printer_status()
         .expect_err("invalid printer section fails independently");
     assert!(matches!(status_error, Error::InvalidPrinterConfig { .. }));
-    assert_eq!(created.load(Ordering::SeqCst), 0);
-    assert_eq!(observed.load(Ordering::SeqCst), 0);
+    assert_eq!(recorder.created(), 0);
+    assert_eq!(recorder.observed(), 0);
 }
 
 #[test]
 fn composition_seam_injects_printer_factory_and_observer_for_status() {
-    let dir = TempDir::new("status");
+    let dir = TempDir::new("comparison-service", "status");
     let fixtures = write_fixtures(
         dir.path(),
         "[printer]\nbase_url = \"http://127.0.0.1:1\"\ntimeout_ms = 50\n",
     );
-    let (collaborators, created, status_calls, observed) = recording_collaborators();
+    let (collaborators, recorder) = RecordingCollaborators::install();
     let composition = Composition::with_collaborators(fixtures.config_path.clone(), collaborators);
 
     let services = composition.services();
-    assert_eq!(created.load(Ordering::SeqCst), 0);
-    assert_eq!(observed.load(Ordering::SeqCst), 0);
+    assert_eq!(recorder.created(), 0);
+    assert_eq!(recorder.observed(), 0);
 
     let status = services.printer_status().expect("injected client status");
     assert_eq!(status.readiness, Readiness::Ready);
     assert_eq!(status.nozzle_temperature, Some(210.0));
-    assert_eq!(created.load(Ordering::SeqCst), 1);
-    assert_eq!(status_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(observed.load(Ordering::SeqCst), 1);
+    assert_eq!(recorder.created(), 1);
+    assert_eq!(recorder.status_calls(), 1);
+    assert_eq!(recorder.observed(), 1);
 }
 
 #[test]
 fn cli_in_process_entry_uses_shared_handler_and_buffers() {
-    let dir = TempDir::new("cli");
+    let dir = TempDir::new("comparison-service", "cli");
     let fixtures = write_fixtures(dir.path(), "");
     let request = left_right_request();
-    let (collaborators, created, status_calls, observed) = recording_collaborators();
+    let (collaborators, recorder) = RecordingCollaborators::install();
 
     let input = ProfilesCompareInput {
         config_path: fixtures.config_path.clone(),
@@ -488,9 +392,9 @@ fn cli_in_process_entry_uses_shared_handler_and_buffers() {
         "unexpected stderr: {}",
         String::from_utf8_lossy(&stderr)
     );
-    assert_eq!(created.load(Ordering::SeqCst), 0);
-    assert_eq!(status_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(observed.load(Ordering::SeqCst), 0);
+    assert_eq!(recorder.created(), 0);
+    assert_eq!(recorder.status_calls(), 0);
+    assert_eq!(recorder.observed(), 0);
 
     let decoded: ComparisonResult = serde_json::from_slice(&stdout).expect("decode CLI JSON");
     let service = LocalComparisonService::from_config_path(&fixtures.config_path);
@@ -550,10 +454,10 @@ fn cli_in_process_entry_uses_shared_handler_and_buffers() {
 
 #[test]
 fn mcp_in_process_entry_matches_cli_and_rejects_extra_locations() {
-    let dir = TempDir::new("mcp");
+    let dir = TempDir::new("comparison-service", "mcp");
     let fixtures = write_fixtures(dir.path(), "");
     let request = left_right_request();
-    let (collaborators, created, status_calls, observed) = recording_collaborators();
+    let (collaborators, recorder) = RecordingCollaborators::install();
     let input = request_json(&request);
 
     let mut cli_out = Vec::new();
@@ -586,12 +490,12 @@ fn mcp_in_process_entry_matches_cli_and_rejects_extra_locations() {
         serde_json::to_value(&cli_result).expect("serialized CLI result")
     );
     assert!(!String::from_utf8_lossy(&mcp_out).contains(&dir.path().display().to_string()));
-    assert_eq!(created.load(Ordering::SeqCst), 0);
-    assert_eq!(status_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(observed.load(Ordering::SeqCst), 0);
+    assert_eq!(recorder.created(), 0);
+    assert_eq!(recorder.status_calls(), 0);
+    assert_eq!(recorder.observed(), 0);
 
     let mut rejected_out = Vec::new();
-    let (collaborators, created, status_calls, observed) = recording_collaborators();
+    let (collaborators, recorder) = RecordingCollaborators::install();
     let rejected_input = json!({
         "left": input["left"],
         "right": input["right"],
@@ -613,9 +517,9 @@ fn mcp_in_process_entry_matches_cli_and_rejects_extra_locations() {
     let rejected_text = String::from_utf8_lossy(&rejected_out);
     assert!(!rejected_text.contains("/private/synthetic/root"));
     assert!(!rejected_text.contains(&dir.path().display().to_string()));
-    assert_eq!(created.load(Ordering::SeqCst), 0);
-    assert_eq!(status_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(observed.load(Ordering::SeqCst), 0);
+    assert_eq!(recorder.created(), 0);
+    assert_eq!(recorder.status_calls(), 0);
+    assert_eq!(recorder.observed(), 0);
 
     let mut error_out = Vec::new();
     let broken_input = json!({
