@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use qidi_mcp::config::{ConfigFile, ProfileConfig};
 use qidi_mcp::model::{Error, PresetKind, PresetOrigin, PresetSummary, ProfileSelector, Slicer};
-use qidi_mcp::profiles::{list_profiles_from_roots, resolve_profile, resolve_profile_from_roots};
+use qidi_mcp::profiles::{
+    list_profiles, list_profiles_from_roots, resolve_effective_preset, resolve_profile,
+    resolve_profile_from_roots,
+};
 use qidi_mcp::roots::{Platform, ProfileRoot, RootEnvironment};
 use serde_json::{Value, json};
 use support::TempConfig;
@@ -209,6 +212,132 @@ fn synthetic_cross_origin_roots(dir: &Path) -> Vec<ProfileRoot> {
             path: user,
         },
     ]
+}
+
+struct Q2SeriesFixtures {
+    qidi_bundled: PathBuf,
+    qidi_user: PathBuf,
+    orca_bundled: PathBuf,
+}
+
+/// Synthetic Q2, Q2C and Combo fixtures owned by the test's temporary
+/// directory.
+///
+/// Q2 and Q2C are separate machine presets for both slicers. "Combo" is only a
+/// name carried by existing preset kinds: a QIDI Studio user process display
+/// name and an OrcaSlicer bundled process whose vendor bundle and display name
+/// are both Combo. It is not a fourth preset kind or a selector field.
+fn write_q2_q2c_combo_fixtures(dir: &Path) -> Q2SeriesFixtures {
+    let qidi_bundled = dir.join("qidi-bundled");
+    let qidi_user = dir.join("qidi-user");
+    let orca_bundled = dir.join("orca-bundled");
+
+    write_json(
+        &qidi_bundled.join("Q Series.json"),
+        &json!({
+            "name": "Q Series",
+            "machine_list": [
+                {"name": "Q2 0.4 nozzle", "sub_path": "machine/Qidi Q2 0.4 nozzle.json"},
+                {"name": "Q2C 0.4 nozzle", "sub_path": "machine/Qidi Q2C 0.4 nozzle.json"}
+            ]
+        }),
+    );
+    write_preset(
+        &qidi_bundled,
+        "Q Series/machine/Qidi Q2 0.4 nozzle.json",
+        json!({
+            "type": "machine",
+            "name": "Q2 0.4 nozzle",
+            "from": "system",
+            "instantiation": "true",
+            "printer_model": "Q2",
+            "synthetic_marker": "q2"
+        }),
+    );
+    write_preset(
+        &qidi_bundled,
+        "Q Series/machine/Qidi Q2C 0.4 nozzle.json",
+        json!({
+            "type": "machine",
+            "name": "Q2C 0.4 nozzle",
+            "from": "system",
+            "instantiation": "true",
+            "printer_model": "Q2C",
+            "synthetic_marker": "q2c"
+        }),
+    );
+    write_preset(
+        &qidi_user,
+        "process/Combo.json",
+        json!({
+            "type": "process",
+            "name": "Combo",
+            "from": "User",
+            "instantiation": "true",
+            "synthetic_marker": "combo-display"
+        }),
+    );
+
+    write_json(
+        &orca_bundled.join("Qidi.json"),
+        &json!({
+            "name": "Qidi",
+            "machine_list": [
+                {"name": "Qidi Q2", "sub_path": "machine/Qidi Q2.json"},
+                {"name": "Qidi Q2C", "sub_path": "machine/Qidi Q2C.json"}
+            ]
+        }),
+    );
+    write_preset(
+        &orca_bundled,
+        "Qidi/machine/Qidi Q2.json",
+        json!({
+            "type": "machine",
+            "name": "Qidi Q2",
+            "from": "system",
+            "instantiation": "true",
+            "printer_model": "Qidi Q2",
+            "synthetic_marker": "orca-q2"
+        }),
+    );
+    write_preset(
+        &orca_bundled,
+        "Qidi/machine/Qidi Q2C.json",
+        json!({
+            "type": "machine",
+            "name": "Qidi Q2C",
+            "from": "system",
+            "instantiation": "true",
+            "printer_model": "Qidi Q2C",
+            "synthetic_marker": "orca-q2c"
+        }),
+    );
+    write_json(
+        &orca_bundled.join("Combo.json"),
+        &json!({
+            "name": "Combo",
+            "process_list": [
+                {"name": "Combo", "sub_path": "process/Combo.json"}
+            ]
+        }),
+    );
+    write_preset(
+        &orca_bundled,
+        "Combo/process/Combo.json",
+        json!({
+            "type": "process",
+            "name": "Combo",
+            "from": "system",
+            "instantiation": "true",
+            "synthetic_marker": "combo-bundle"
+        }),
+    );
+
+    Q2SeriesFixtures {
+        qidi_bundled,
+        qidi_user,
+        orca_bundled,
+    }
 }
 
 #[test]
@@ -526,6 +655,270 @@ fn unknown_selectors_match_nothing() {
     .expect("known selector resolves");
     assert_eq!(known.name, "Known");
     assert_eq!(known.origin, PresetOrigin::User);
+}
+
+#[test]
+fn synthetic_q2_q2c_and_combo_fixtures_resolve_only_their_own_selectors() {
+    let dir = TempDir::new();
+    let fixtures = write_q2_q2c_combo_fixtures(dir.path());
+    let profiles = profile_config(
+        &[
+            fixtures.qidi_bundled.as_path(),
+            fixtures.qidi_user.as_path(),
+        ],
+        &[fixtures.orca_bundled.as_path()],
+    );
+    let env = synthetic_env(dir.path());
+
+    assert_eq!(profiles.qidi_studio_roots().len(), 2);
+    assert_eq!(profiles.orca_slicer_roots().len(), 1);
+    assert!(
+        profiles
+            .qidi_studio_roots()
+            .iter()
+            .chain(profiles.orca_slicer_roots())
+            .all(|root| root.starts_with(dir.path()))
+    );
+
+    let qidi_q2 = PresetSummary {
+        slicer: Slicer::QidiStudio,
+        kind: PresetKind::Machine,
+        origin: PresetOrigin::Bundled,
+        id: "Q Series/machine/Qidi Q2 0.4 nozzle".to_string(),
+        name: "Q2 0.4 nozzle".to_string(),
+    };
+    let qidi_q2c = PresetSummary {
+        slicer: Slicer::QidiStudio,
+        kind: PresetKind::Machine,
+        origin: PresetOrigin::Bundled,
+        id: "Q Series/machine/Qidi Q2C 0.4 nozzle".to_string(),
+        name: "Q2C 0.4 nozzle".to_string(),
+    };
+    let qidi_combo = PresetSummary {
+        slicer: Slicer::QidiStudio,
+        kind: PresetKind::Process,
+        origin: PresetOrigin::User,
+        id: "process/Combo".to_string(),
+        name: "Combo".to_string(),
+    };
+    let orca_q2 = PresetSummary {
+        slicer: Slicer::OrcaSlicer,
+        kind: PresetKind::Machine,
+        origin: PresetOrigin::Bundled,
+        id: "Qidi/machine/Qidi Q2".to_string(),
+        name: "Qidi Q2".to_string(),
+    };
+    let orca_q2c = PresetSummary {
+        slicer: Slicer::OrcaSlicer,
+        kind: PresetKind::Machine,
+        origin: PresetOrigin::Bundled,
+        id: "Qidi/machine/Qidi Q2C".to_string(),
+        name: "Qidi Q2C".to_string(),
+    };
+    let orca_combo = PresetSummary {
+        slicer: Slicer::OrcaSlicer,
+        kind: PresetKind::Process,
+        origin: PresetOrigin::Bundled,
+        id: "Combo/process/Combo".to_string(),
+        name: "Combo".to_string(),
+    };
+
+    let listed = list_profiles(&profiles, &env);
+    assert!(
+        listed.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        listed.diagnostics
+    );
+    assert_eq!(
+        listed.presets,
+        vec![
+            qidi_q2.clone(),
+            qidi_q2c.clone(),
+            qidi_combo.clone(),
+            orca_q2.clone(),
+            orca_q2c.clone(),
+            orca_combo.clone(),
+        ]
+    );
+    assert!(listed.presets.iter().all(|preset| matches!(
+        preset.kind,
+        PresetKind::Machine | PresetKind::Process | PresetKind::Filament
+    )));
+
+    let qidi_q2_selector = selector(
+        Slicer::QidiStudio,
+        PresetKind::Machine,
+        Some(PresetOrigin::Bundled),
+        &qidi_q2.id,
+    );
+    let qidi_q2c_selector = selector(
+        Slicer::QidiStudio,
+        PresetKind::Machine,
+        Some(PresetOrigin::Bundled),
+        &qidi_q2c.id,
+    );
+    let qidi_combo_selector = selector(
+        Slicer::QidiStudio,
+        PresetKind::Process,
+        Some(PresetOrigin::User),
+        &qidi_combo.id,
+    );
+    let orca_q2_selector = selector(
+        Slicer::OrcaSlicer,
+        PresetKind::Machine,
+        Some(PresetOrigin::Bundled),
+        &orca_q2.id,
+    );
+    let orca_q2c_selector = selector(
+        Slicer::OrcaSlicer,
+        PresetKind::Machine,
+        Some(PresetOrigin::Bundled),
+        &orca_q2c.id,
+    );
+    let orca_combo_selector = selector(
+        Slicer::OrcaSlicer,
+        PresetKind::Process,
+        Some(PresetOrigin::Bundled),
+        &orca_combo.id,
+    );
+
+    // The Q2 selector resolves only Q2 and the Q2C selector resolves only Q2C;
+    // the selections stay distinct and never fall back to each other.
+    assert_eq!(
+        resolve_profile(&profiles, &env, &qidi_q2_selector).expect("Q2 selector resolves"),
+        qidi_q2
+    );
+    assert_eq!(
+        resolve_profile(&profiles, &env, &qidi_q2c_selector).expect("Q2C selector resolves"),
+        qidi_q2c
+    );
+    assert_eq!(
+        resolve_profile(&profiles, &env, &orca_q2_selector).expect("Orca Q2 selector resolves"),
+        orca_q2
+    );
+    assert_eq!(
+        resolve_profile(&profiles, &env, &orca_q2c_selector).expect("Orca Q2C selector resolves"),
+        orca_q2c
+    );
+    assert_ne!(qidi_q2, qidi_q2c);
+    assert_ne!(qidi_q2.id, qidi_q2c.id);
+    assert_ne!(orca_q2, orca_q2c);
+    assert_ne!(orca_q2.id, orca_q2c.id);
+
+    // The normal selector for each Combo-named preset resolves only that
+    // preset, with or without an explicit origin.
+    assert_eq!(
+        resolve_profile(&profiles, &env, &qidi_combo_selector).expect("QIDI Combo resolves"),
+        qidi_combo
+    );
+    assert_eq!(
+        resolve_profile(
+            &profiles,
+            &env,
+            &selector(
+                Slicer::QidiStudio,
+                PresetKind::Process,
+                None,
+                &qidi_combo.id
+            ),
+        )
+        .expect("QIDI Combo resolves without origin"),
+        qidi_combo
+    );
+    assert_eq!(
+        resolve_profile(&profiles, &env, &orca_combo_selector).expect("Orca Combo resolves"),
+        orca_combo
+    );
+    assert_eq!(
+        resolve_profile(
+            &profiles,
+            &env,
+            &selector(
+                Slicer::OrcaSlicer,
+                PresetKind::Process,
+                None,
+                &orca_combo.id
+            ),
+        )
+        .expect("Orca Combo resolves without origin"),
+        orca_combo
+    );
+
+    // Combo display and bundle names never infer a counterpart or pair with
+    // Q2 or Q2C: every selection returns exactly the selected preset, and the
+    // bare Combo name is not a selector identity.
+    assert_ne!(qidi_combo, qidi_q2);
+    assert_ne!(qidi_combo, qidi_q2c);
+    assert_ne!(orca_combo, orca_q2);
+    assert_ne!(orca_combo, orca_q2c);
+    assert_unknown(resolve_profile(
+        &profiles,
+        &env,
+        &selector(Slicer::QidiStudio, PresetKind::Process, None, "Combo"),
+    ));
+    assert_unknown(resolve_profile(
+        &profiles,
+        &env,
+        &selector(Slicer::OrcaSlicer, PresetKind::Process, None, "Combo"),
+    ));
+
+    // Combo is a display or bundle name on an existing kind, not a new preset
+    // kind or selector field.
+    let serialized = serde_json::to_value(&qidi_combo_selector).expect("selector serializes");
+    let object = serialized
+        .as_object()
+        .expect("serialized selector is an object");
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["id", "kind", "origin", "slicer"]);
+    assert_eq!(object["kind"], json!("process"));
+    assert!(object.get("combo").is_none());
+
+    // Effective values come only from the selected preset chain and stay
+    // distinct for Q2, Q2C and Combo.
+    let qidi_q2_values = resolve_effective_preset(&profiles, &env, &qidi_q2_selector)
+        .expect("Q2 effective values resolve");
+    let qidi_q2c_values = resolve_effective_preset(&profiles, &env, &qidi_q2c_selector)
+        .expect("Q2C effective values resolve");
+    let qidi_combo_values = resolve_effective_preset(&profiles, &env, &qidi_combo_selector)
+        .expect("QIDI Combo effective values resolve");
+    let orca_q2_values = resolve_effective_preset(&profiles, &env, &orca_q2_selector)
+        .expect("Orca Q2 effective values resolve");
+    let orca_q2c_values = resolve_effective_preset(&profiles, &env, &orca_q2c_selector)
+        .expect("Orca Q2C effective values resolve");
+    let orca_combo_values = resolve_effective_preset(&profiles, &env, &orca_combo_selector)
+        .expect("Orca Combo effective values resolve");
+
+    assert_eq!(
+        qidi_q2_values.values,
+        json!({"printer_model": "Q2", "synthetic_marker": "q2"})
+    );
+    assert_eq!(
+        qidi_q2c_values.values,
+        json!({"printer_model": "Q2C", "synthetic_marker": "q2c"})
+    );
+    assert_eq!(
+        qidi_combo_values.values,
+        json!({"synthetic_marker": "combo-display"})
+    );
+    assert_eq!(
+        orca_q2_values.values,
+        json!({"printer_model": "Qidi Q2", "synthetic_marker": "orca-q2"})
+    );
+    assert_eq!(
+        orca_q2c_values.values,
+        json!({"printer_model": "Qidi Q2C", "synthetic_marker": "orca-q2c"})
+    );
+    assert_eq!(
+        orca_combo_values.values,
+        json!({"synthetic_marker": "combo-bundle"})
+    );
+    assert_ne!(qidi_q2_values.values, qidi_q2c_values.values);
+    assert_ne!(qidi_q2_values.values, qidi_combo_values.values);
+    assert_ne!(qidi_q2c_values.values, qidi_combo_values.values);
+    assert_ne!(orca_q2_values.values, orca_q2c_values.values);
+    assert_ne!(orca_q2_values.values, orca_combo_values.values);
+    assert_ne!(orca_q2c_values.values, orca_combo_values.values);
 }
 
 #[test]
