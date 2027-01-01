@@ -1,7 +1,9 @@
 //! Offline profile listing shared by the CLI and MCP transports.
 
+use serde_json::Value;
+
 use crate::config::ProfileConfig;
-use crate::index::SelectorCandidate;
+use crate::index::{PresetIndex, SelectorCandidate};
 use crate::model::{
     Error, PresetKind, PresetOrigin, PresetSummary, ProfileDiagnostic, ProfileList,
     ProfileSelector, Slicer,
@@ -9,6 +11,17 @@ use crate::model::{
 use crate::orca::OrcaIndex;
 use crate::qidi::QidiIndex;
 use crate::roots::{ProfileRoot, RootEnvironment, resolve_profile_roots};
+
+/// A resolved selectable preset with its merged effective values.
+///
+/// Effective values apply the validated inheritance chain from root base to
+/// the selected preset, excluding top-level preset metadata keys. Validation
+/// failures yield no resolved preset and no partial values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectivePreset {
+    pub summary: PresetSummary,
+    pub values: Value,
+}
 
 /// Index local presets for both slicers without network access.
 ///
@@ -43,18 +56,61 @@ pub fn resolve_profile_from_roots(
     roots: &[ProfileRoot],
     selector: &ProfileSelector,
 ) -> Result<PresetSummary, Error> {
-    let (matched, hidden) = match selector.slicer {
+    match selector.slicer {
         Slicer::QidiStudio => {
             let index = QidiIndex::build(roots);
-            collect_matches(index.selector_candidates(), selector)
+            select_profile(index.selector_candidates(), selector).map(|candidate| candidate.summary)
         }
         Slicer::OrcaSlicer => {
             let index = OrcaIndex::build(roots);
-            collect_matches(index.selector_candidates(), selector)
+            select_profile(index.selector_candidates(), selector).map(|candidate| candidate.summary)
+        }
+    }
+}
+
+/// Resolve one explicit profile selector and merge its effective values.
+///
+/// A missing, cyclic, ambiguous or invalid inheritance chain yields a preset
+/// error with no merged values and no partial result.
+pub fn resolve_effective_preset(
+    config: &ProfileConfig,
+    env: &RootEnvironment,
+    selector: &ProfileSelector,
+) -> Result<EffectivePreset, Error> {
+    let roots = resolve_profile_roots(config, env);
+    resolve_effective_preset_from_roots(&roots, selector)
+}
+
+/// Resolve one explicit profile selector over already resolved roots and merge
+/// its validated inheritance chain into effective values.
+pub fn resolve_effective_preset_from_roots(
+    roots: &[ProfileRoot],
+    selector: &ProfileSelector,
+) -> Result<EffectivePreset, Error> {
+    let index = PresetIndex::build_with_values(selector.slicer, roots);
+    let candidate = select_profile(index.selector_candidates(), selector)?;
+    let values = match index.effective_values(candidate.record_index) {
+        Some(values) => values,
+        None => {
+            let message = index
+                .preset_failure(candidate.record_index)
+                .expect("a selected candidate without effective values carries a failure");
+            return Err(Error::Preset {
+                message: message.to_string(),
+            });
         }
     };
+    Ok(EffectivePreset {
+        summary: candidate.summary,
+        values,
+    })
+}
 
-    let mut matched = matched;
+fn select_profile(
+    candidates: &[SelectorCandidate],
+    selector: &ProfileSelector,
+) -> Result<SelectorCandidate, Error> {
+    let (mut matched, hidden) = collect_matches(candidates, selector);
     match matched.len() {
         0 if hidden > 0 => Err(Error::Preset {
             message: "unknown profile selection: hidden base is not selectable".to_string(),
@@ -72,7 +128,7 @@ pub fn resolve_profile_from_roots(
 fn collect_matches(
     candidates: &[SelectorCandidate],
     selector: &ProfileSelector,
-) -> (Vec<PresetSummary>, usize) {
+) -> (Vec<SelectorCandidate>, usize) {
     let mut matched = Vec::new();
     let mut hidden = 0;
     for candidate in candidates {
@@ -87,7 +143,7 @@ fn collect_matches(
             continue;
         }
         if candidate.selectable {
-            matched.push(summary.clone());
+            matched.push(candidate.clone());
         } else {
             hidden += 1;
         }
