@@ -1,6 +1,6 @@
 ## 1. Comparison model and diff engine
 
-- [ ] 1.1 Define typed selector, preset reference, comparison result, difference entry, summary and diagnostic models. Test JSON round trips for missing, null and empty values.
+- [x] 1.1 Define typed selector, preset reference, comparison result, difference entry, summary and diagnostic models. Test JSON round trips for missing, null and empty values.
 - [ ] 1.2 Implement the typed diff with sorted object keys, order-sensitive arrays, numeric value equality and deterministic ordering. Test each case plus differing object key order.
 - [ ] 1.3 Test that identical inputs to the diff engine yield zero differences.
 
