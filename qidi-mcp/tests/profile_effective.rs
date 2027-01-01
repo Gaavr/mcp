@@ -981,6 +981,136 @@ fn synthetic_config_preserves_array_order_for_comparison() {
     );
 }
 
+#[test]
+fn synthetic_config_overridden_parents_with_different_raw_files_yield_zero_differences() {
+    let dir = TempDir::new();
+    let qidi_root = dir.path().join("qidi-user");
+    let orca_root = dir.path().join("orca-user");
+    fs::create_dir_all(&qidi_root).expect("create synthetic qidi root");
+    write_preset(
+        &orca_root,
+        "process/Parent A.json",
+        &json!({
+            "type": "process",
+            "name": "Parent A",
+            "from": "User",
+            "inherits": null,
+            "instantiation": "false",
+            "setting_id": "parent-a-setting",
+            "speed": 100,
+            "parent_only": "parent-a-only",
+            "nested": {
+                "kept": "shared-value",
+                "overridden": "parent-a-value",
+                "meta": { "name": "parent-a-nested" }
+            },
+            "array_value": ["parent-a"]
+        }),
+    );
+    write_preset(
+        &orca_root,
+        "process/Parent B.json",
+        &json!({
+            "type": "process",
+            "name": "Parent B",
+            "from": "User",
+            "inherits": null,
+            "instantiation": "false",
+            "setting_id": "parent-b-setting",
+            "speed": 900,
+            "parent_only": "parent-b-only",
+            "nested": {
+                "kept": "shared-value",
+                "overridden": "parent-b-value",
+                "meta": { "name": "parent-b-nested" }
+            },
+            "array_value": ["parent-b", "second"]
+        }),
+    );
+    write_preset(
+        &orca_root,
+        "process/Left Child.json",
+        &json!({
+            "type": "process",
+            "name": "Left Child",
+            "from": "User",
+            "inherits": "Parent A",
+            "instantiation": "true",
+            "setting_id": "left-child-setting",
+            "speed": 200,
+            "parent_only": "child-value",
+            "nested": {
+                "overridden": "child-value",
+                "meta": { "name": "child-nested" }
+            },
+            "array_value": ["final"]
+        }),
+    );
+    write_preset(
+        &orca_root,
+        "process/Right Child.json",
+        &json!({
+            "type": "process",
+            "name": "Right Child",
+            "from": "User",
+            "inherits": "Parent B",
+            "instantiation": "true",
+            "setting_id": "right-child-setting",
+            "speed": 200,
+            "parent_only": "child-value",
+            "nested": {
+                "overridden": "child-value",
+                "meta": { "name": "child-nested" }
+            },
+            "array_value": ["final"]
+        }),
+    );
+
+    let raw_parent_a = fs::read_to_string(orca_root.join("process/Parent A.json"))
+        .expect("read raw parent A file");
+    let raw_parent_b = fs::read_to_string(orca_root.join("process/Parent B.json"))
+        .expect("read raw parent B file");
+    assert_ne!(
+        raw_parent_a, raw_parent_b,
+        "fixture regression requires differing raw parent files"
+    );
+
+    let profiles =
+        synthetic_profile_config(dir.path(), &[qidi_root.as_path()], &[orca_root.as_path()]);
+    assert_eq!(profiles.qidi_studio_roots().len(), 1);
+    assert_eq!(profiles.orca_slicer_roots().len(), 1);
+    let env = synthetic_env(dir.path());
+
+    let left = resolve_effective_preset(&profiles, &env, &process_selector("process/Left Child"))
+        .expect("left child resolves through its overridden parent");
+    let right = resolve_effective_preset(&profiles, &env, &process_selector("process/Right Child"))
+        .expect("right child resolves through its overridden parent");
+
+    assert_eq!(left.summary.name, "Left Child");
+    assert_eq!(right.summary.name, "Right Child");
+    assert_eq!(
+        left.values, right.values,
+        "different raw parent files must resolve to equal effective values"
+    );
+    assert_eq!(
+        left.values,
+        json!({
+            "speed": 200,
+            "parent_only": "child-value",
+            "nested": {
+                "kept": "shared-value",
+                "overridden": "child-value",
+                "meta": { "name": "child-nested" }
+            },
+            "array_value": ["final"]
+        })
+    );
+    assert!(
+        diff_values(&left.values, &right.values).is_empty(),
+        "presets with differing raw parents but equal effective values yield zero differences"
+    );
+}
+
 fn preset_failure_message(
     result: Result<qidi_mcp::profiles::EffectivePreset, Error>,
     case: &str,
