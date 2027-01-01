@@ -73,6 +73,10 @@ qidic profiles compare --config config.toml \
   --right-slicer orca_slicer --right-kind process --right-origin user \
   --right-id process/synthetic-right
 
+# Offline configuration diagnostics; no printer, network, profile reads or writes.
+qidic doctor --config config.toml
+qidic doctor --json --config config.toml
+
 # MCP server over stdio (stdout carries protocol messages only).
 qidic serve --config config.toml
 ```
@@ -95,6 +99,20 @@ slicer executable or file writes, selecting each side with `--left-*` and
 effective-value semantics, output fields, privacy guarantees and exit behavior;
 a completed comparison, including one with differences, exits 0 and failures
 exit 1.
+
+## Offline configuration doctor
+
+`qidic doctor` checks whether the resolved local configuration file is readable
+and whether the `[printer]` and `[profiles]` sections are valid independently.
+It accepts `--config PATH`, `--format text|json` and `--json`. It always prints
+a complete diagnostic report to stdout with empty stderr and exits 0 only when
+the file is readable, valid TOML and both sections are `ok`; missing, malformed
+or invalid configuration still produces a report and exits 1. Output omits the
+configuration path, profile root paths, configuration values and secrets. It
+never probes the network, constructs printer clients, reads profiles, runs
+subprocesses, writes files or adds an MCP tool. See
+[offline configuration doctor](docs/doctor.md) for path resolution, the fixed
+text and JSON contract, exit semantics, privacy guarantees and non-goals.
 
 ## Smoke test from a clean checkout
 
@@ -123,6 +141,7 @@ client at its absolute path and an absolute configuration file path.
 
 - [CLI specification](openspec/specs/cli/spec.md)
 - [Local configuration](docs/configuration.md)
+- [Offline configuration doctor](docs/doctor.md)
 - [Offline profile comparison](docs/profile-comparison.md)
 - [MCP client setup for Codex and OpenCode](docs/clients.md)
 - [Profile roots](docs/profile-roots.md)

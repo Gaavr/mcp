@@ -7,7 +7,7 @@ never exposes the file path or its contents to MCP clients.
 
 The configuration path is resolved in this order:
 
-1. `--config PATH` on `status`, `profiles list`, `profiles compare` or `serve`.
+1. `--config PATH` on `status`, `profiles list`, `profiles compare`, `doctor` or `serve`.
 2. The `QIDIC_CONFIG` environment variable, when set to a non-empty value.
 3. `qidic.toml` in the current working directory.
 
@@ -29,6 +29,11 @@ not prevent `qidic profiles list` or `qidic profiles compare` from working, and
 an invalid `[profiles]` section does not prevent `qidic status` from working.
 A missing or unreadable file makes `qidic status`, `qidic profiles list` and
 `qidic profiles compare` fail with `config_read`.
+`qidic doctor` reports both sections independently as `ok` or `error` without
+connecting to a printer or reading profiles; a missing, unreadable or malformed
+file reports both sections `error` with `config_read`. See
+[offline configuration doctor](doctor.md) for its report contract, exit
+semantics, privacy guarantees and non-goals.
 `qidic serve` starts even when the file is missing or invalid; each tool call
 then reports `config_read`, or the section's validation error, in its result.
 
@@ -99,12 +104,16 @@ effective-value semantics, output fields, privacy guarantees and exit behavior.
 
 ## Output and errors
 
-`status`, `profiles list` and `profiles compare` print text by default.
-`--json` is shorthand for `--format json`. JSON status keeps unavailable
-measurements as `null` and zero as `0.0`. Profile listing JSON includes a
-`presets` array and a `diagnostics` array. In text mode, listing diagnostics are
-printed to stderr. See [offline profile comparison](profile-comparison.md) for
-comparison output fields, exit behavior and privacy guarantees.
+`status`, `profiles list`, `profiles compare` and `doctor` print text by
+default. `--json` is shorthand for `--format json`. JSON status keeps
+unavailable measurements as `null` and zero as `0.0`. Profile listing JSON
+includes a `presets` array and a `diagnostics` array. In text mode, listing
+diagnostics are printed to stderr. `qidic doctor` always writes its complete
+text or JSON report to stdout with empty stderr and exits `0` only when both
+sections are `ok`; see [offline configuration doctor](doctor.md) for the fixed
+field contract, exit semantics, privacy guarantees and non-goals. See
+[offline profile comparison](profile-comparison.md) for comparison output fields,
+exit behavior and privacy guarantees.
 
 Errors go to stderr as `Error [<kind>]: <message>`, or as a JSON object with
 `kind` and `message` fields when a tool fails over MCP. Error kinds are

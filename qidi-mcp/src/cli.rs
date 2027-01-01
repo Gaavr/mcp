@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::comparison::handle_comparison;
+use crate::doctor::{DoctorReport, DoctorSection, DoctorStatus, diagnose};
 use crate::mcp::serve_stdio;
 use crate::model::{
     ComparisonRequest, ComparisonResult, DifferenceSide, DifferenceState, Error, PresetKind,
@@ -32,8 +33,25 @@ enum Command {
     Status(StatusArgs),
     /// Inspect local slicer profiles without connecting to a printer.
     Profiles(ProfilesArgs),
+    /// Report offline configuration diagnostics without contacting a printer.
+    Doctor(DoctorArgs),
     /// Serve the read-only MCP interface over stdio.
     Serve(ServeArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct DoctorArgs {
+    /// Path to the local TOML configuration file.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
+    /// Shortcut for `--format json`.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -197,6 +215,19 @@ pub struct ProfilesCompareInput {
     pub format: OutputFormat,
 }
 
+/// Protocol input for the in-process `qidic doctor` entry point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorInput {
+    pub config_path: PathBuf,
+    pub format: OutputFormat,
+}
+
+impl From<&DoctorInput> for DoctorInput {
+    fn from(input: &DoctorInput) -> Self {
+        input.clone()
+    }
+}
+
 /// Run the parsed command-line interface.
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
@@ -206,6 +237,7 @@ pub fn run() -> ExitCode {
             ProfilesCommand::List(args) => run_profiles_list(args),
             ProfilesCommand::Compare(args) => run_profiles_compare(args),
         },
+        Some(Command::Doctor(args)) => run_doctor(args),
         Some(Command::Serve(args)) => run_serve(args),
         None => ExitCode::SUCCESS,
     }
@@ -231,6 +263,86 @@ fn run_serve(args: ServeArgs) -> ExitCode {
             eprintln!("Error [internal]: {error}");
             ExitCode::from(1)
         }
+    }
+}
+
+fn run_doctor(args: DoctorArgs) -> ExitCode {
+    let input = DoctorInput {
+        config_path: config_path(args.config),
+        format: output_format(args.format, args.json),
+    };
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut stdout = stdout.lock();
+    let mut stderr = stderr.lock();
+    doctor_entry(input, &mut stdout, &mut stderr)
+}
+
+/// In-process CLI entry point for `qidic doctor`.
+///
+/// Accepts the resolved configuration path and output format plus separate
+/// output writers instead of reading process arguments or standard streams.
+pub fn doctor_entry(
+    input: impl Into<DoctorInput>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let input = input.into();
+    let report = diagnose(input.config_path);
+    let rendered = match input.format {
+        OutputFormat::Text => format!("{}\n", render_doctor_text(&report)),
+        OutputFormat::Json => match serde_json::to_string_pretty(&report) {
+            Ok(json) => format!("{json}\n"),
+            Err(_) => {
+                let _ = writeln!(
+                    stderr,
+                    "Error [internal]: could not serialize doctor report"
+                );
+                let _ = stderr.flush();
+                return ExitCode::from(1);
+            }
+        },
+    };
+    if stdout
+        .write_all(rendered.as_bytes())
+        .and_then(|_| stdout.flush())
+        .is_err()
+    {
+        let _ = writeln!(stderr, "Error [internal]: could not write doctor output");
+        let _ = stderr.flush();
+        return ExitCode::from(1);
+    }
+    if report.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn render_doctor_text(report: &DoctorReport) -> String {
+    format!(
+        "Status: {}\nPrinter: {}\nProfiles: {}",
+        doctor_status_label(report.status),
+        doctor_section_text(&report.sections.printer),
+        doctor_section_text(&report.sections.profiles),
+    )
+}
+
+fn doctor_status_label(status: DoctorStatus) -> &'static str {
+    match status {
+        DoctorStatus::Ok => "ok",
+        DoctorStatus::Error => "error",
+    }
+}
+
+fn doctor_section_text(section: &DoctorSection) -> String {
+    match section.status {
+        DoctorStatus::Ok => "ok".to_string(),
+        DoctorStatus::Error => format!(
+            "error [{}]: {}",
+            section.error_kind.as_deref().unwrap_or("internal"),
+            section.message.as_deref().unwrap_or("")
+        ),
     }
 }
 

@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod comparison;
 pub mod config;
+pub mod doctor;
 mod index;
 pub mod mcp;
 pub mod model;
