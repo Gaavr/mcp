@@ -56,7 +56,7 @@ Replace it with the local Moonraker address.
 
 ### `[printer]`
 
-Required for `qidic status` and the `printer_status` MCP tool.
+Required for `qidic status`, `qidic box` and the `printer_status` and `box_status` MCP tools.
 
 | Key | Required | Default | Rules |
 | --- | --- | --- | --- |

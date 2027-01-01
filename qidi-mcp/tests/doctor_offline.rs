@@ -751,6 +751,15 @@ fn child_mcp_tool_discovery_is_unchanged_and_exposes_no_doctor_tool() {
                     }
                 },
                 {
+                    "name": "box_status",
+                    "description": "Read QIDI Box telemetry from the configured printer.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }
+                },
+                {
                     "name": "profiles_list",
                     "description": "List local QIDI Studio and OrcaSlicer profiles.",
                     "inputSchema": {
@@ -825,7 +834,12 @@ fn child_mcp_tool_discovery_is_unchanged_and_exposes_no_doctor_tool() {
         .collect();
     assert_eq!(
         tool_names,
-        ["printer_status", "profiles_list", "profiles_compare"]
+        [
+            "printer_status",
+            "box_status",
+            "profiles_list",
+            "profiles_compare"
+        ]
     );
     assert!(!tool_names.contains(&"doctor"));
 

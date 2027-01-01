@@ -1,3 +1,4 @@
+pub mod box_status;
 pub mod cli;
 pub mod comparison;
 pub mod config;

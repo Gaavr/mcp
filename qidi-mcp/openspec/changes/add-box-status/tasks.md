@@ -1,0 +1,5 @@
+- [x] 1.1 Parse typed telemetry and test missing fields, unknown slot IDs and metadata exclusion.
+- [x] 1.2 Implement bounded GET discovery and test request paths with a mock printer.
+- [x] 1.3 Add CLI text and JSON reports with synthetic fixtures.
+- [x] 1.4 Add the argument-free MCP tool and verify tool discovery and invalid input handling.
+- [x] 1.5 Document the configuration and verify both interfaces on a Q2 Combo.

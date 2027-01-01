@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::box_status::BoxStatus;
 use crate::comparison::{LocalComparisonService, ProfileComparison, handle_comparison};
 use crate::config::{ConfigFile, PrinterConfig};
 use crate::model::{ComparisonRequest, ComparisonResult, Error, PrinterStatus, ProfileList};
@@ -23,6 +24,16 @@ pub trait ProfileListService: Send + Sync {
 /// One read-only printer client created on demand for a status operation.
 pub trait PrinterClient: Send + Sync {
     fn status(&self) -> Result<PrinterStatus, Error>;
+
+    /// Read-only QIDI Box telemetry; unsupported clients return the default.
+    fn box_status(&self) -> Result<BoxStatus, Error> {
+        Ok(BoxStatus::default())
+    }
+}
+
+/// Source of typed read-only QIDI Box telemetry.
+pub trait BoxStatusService: Send + Sync {
+    fn box_status(&self) -> Result<BoxStatus, Error>;
 }
 
 /// Factory for printer clients.
@@ -56,6 +67,10 @@ struct MoonrakerPrinterClient {
 impl PrinterClient for MoonrakerPrinterClient {
     fn status(&self) -> Result<PrinterStatus, Error> {
         self.inner.status()
+    }
+
+    fn box_status(&self) -> Result<BoxStatus, Error> {
+        self.inner.box_status()
     }
 }
 
@@ -166,6 +181,10 @@ impl Composition {
                 factory: Arc::clone(&self.collaborators.factory),
                 observer: Arc::clone(&self.collaborators.observer),
             },
+            LocalBoxStatus {
+                config: self.config.clone(),
+                factory: Arc::clone(&self.collaborators.factory),
+            },
             LocalProfileList {
                 config: self.config.clone(),
             },
@@ -188,6 +207,7 @@ struct ComparisonEntry {
 #[derive(Clone)]
 pub struct Services {
     printer_status: Arc<dyn PrinterStatusService>,
+    box_status: Arc<dyn BoxStatusService>,
     profile_list: Arc<dyn ProfileListService>,
     comparison: Arc<dyn ProfileComparison>,
     comparison_entry: Option<ComparisonEntry>,
@@ -210,25 +230,29 @@ impl Services {
     {
         Self {
             printer_status: Arc::new(printer_status),
+            box_status: Arc::new(DefaultBoxStatus),
             profile_list: Arc::new(profile_list),
             comparison: Arc::new(comparison),
             comparison_entry: None,
         }
     }
 
-    fn with_comparison_entry<P, L, C>(
+    fn with_comparison_entry<P, B, L, C>(
         printer_status: P,
+        box_status: B,
         profile_list: L,
         comparison: C,
         entry: ComparisonEntry,
     ) -> Self
     where
         P: PrinterStatusService + 'static,
+        B: BoxStatusService + 'static,
         L: ProfileListService + 'static,
         C: ProfileComparison + 'static,
     {
         Self {
             printer_status: Arc::new(printer_status),
+            box_status: Arc::new(box_status),
             profile_list: Arc::new(profile_list),
             comparison: Arc::new(comparison),
             comparison_entry: Some(entry),
@@ -245,6 +269,10 @@ impl Services {
 
     pub fn printer_status(&self) -> Result<PrinterStatus, Error> {
         self.printer_status.status()
+    }
+
+    pub fn box_status(&self) -> Result<BoxStatus, Error> {
+        self.box_status.box_status()
     }
 
     pub fn profiles_list(&self) -> Result<ProfileList, Error> {
@@ -290,6 +318,27 @@ impl PrinterStatusService for LocalPrinterStatus {
         let result = client.status();
         self.observer.observe(&result);
         result
+    }
+}
+
+struct DefaultBoxStatus;
+
+impl BoxStatusService for DefaultBoxStatus {
+    fn box_status(&self) -> Result<BoxStatus, Error> {
+        Ok(BoxStatus::default())
+    }
+}
+
+struct LocalBoxStatus {
+    config: ConfigFile,
+    factory: Arc<dyn PrinterClientFactory>,
+}
+
+impl BoxStatusService for LocalBoxStatus {
+    fn box_status(&self) -> Result<BoxStatus, Error> {
+        let printer = self.config.printer()?;
+        let client = self.factory.create(&printer)?;
+        client.box_status()
     }
 }
 

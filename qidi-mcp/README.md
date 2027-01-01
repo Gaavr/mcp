@@ -5,8 +5,8 @@ An independent project for QIDI printers, unaffiliated with QIDI Tech.
 `qidic` is a read-only Rust executable for macOS and Linux. It provides a CLI
 and an MCP server over stdio. Printer status queries target Moonraker on a Q2
 Combo, and local profile inspection reads QIDI Studio and OrcaSlicer presets.
-Printer access and profile inspection work independently. QIDI Box support
-requires verification; see the [implementation research](docs/research.md).
+Printer access and profile inspection work independently. [QIDI Box telemetry](docs/box.md)
+is available through `qidic box --json` and the `box_status` MCP tool.
 
 ## Build locally
 

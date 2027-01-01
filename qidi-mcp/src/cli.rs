@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::box_status::BoxStatus;
 use crate::comparison::handle_comparison;
 use crate::doctor::{DoctorReport, DoctorSection, DoctorStatus, diagnose};
 use crate::mcp::serve_stdio;
@@ -31,6 +32,8 @@ pub struct Cli {
 enum Command {
     /// Print the configured printer status.
     Status(StatusArgs),
+    /// Print the configured printer's QIDI Box telemetry.
+    Box(StatusArgs),
     /// Inspect local slicer profiles without connecting to a printer.
     Profiles(ProfilesArgs),
     /// Report offline configuration diagnostics without contacting a printer.
@@ -233,6 +236,7 @@ pub fn run() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Status(args)) => run_status(args),
+        Some(Command::Box(args)) => run_box(args),
         Some(Command::Profiles(args)) => match args.command {
             ProfilesCommand::List(args) => run_profiles_list(args),
             ProfilesCommand::Compare(args) => run_profiles_compare(args),
@@ -368,6 +372,126 @@ fn status_output(args: &StatusArgs) -> Result<String, Error> {
         OutputFormat::Json => serde_json::to_string_pretty(&status).map_err(|_| Error::Internal {
             message: "could not serialize printer status".to_string(),
         }),
+    }
+}
+
+fn run_box(args: StatusArgs) -> ExitCode {
+    match box_output(&args) {
+        Ok(output) => {
+            println!("{output}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Error [{}]: {error}", error.kind());
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn box_output(args: &StatusArgs) -> Result<String, Error> {
+    let services = Services::local(config_path(args.config.clone()));
+    let status = services.box_status()?;
+
+    match output_format(args.format, args.json) {
+        OutputFormat::Text => Ok(render_box_text(&status)),
+        OutputFormat::Json => serde_json::to_string_pretty(&status).map_err(|_| Error::Internal {
+            message: "could not serialize box status".to_string(),
+        }),
+    }
+}
+
+fn render_box_text(status: &BoxStatus) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("Available: {}", status.available));
+    lines.push(format!(
+        "Loaded slot: {}",
+        format_optional_number(status.loaded_slot)
+    ));
+    lines.push(format!(
+        "Auto refill: {}",
+        format_auto_refill(status.auto_refill.as_deref())
+    ));
+    lines.push(format!("Boxes: {}", status.boxes.len()));
+
+    for box_info in &status.boxes {
+        lines.push(format!(
+            "Box {}: {}",
+            box_info.index,
+            box_online_label(box_info.online)
+        ));
+        lines.push(format!(
+            "  Temperature: {}",
+            format_temperature(box_info.temperature)
+        ));
+        lines.push(format!(
+            "  Humidity: {}",
+            format_humidity(box_info.humidity)
+        ));
+        lines.push(format!("  Target: {}", format_temperature(box_info.target)));
+        lines.push(format!(
+            "  Dry state: {}",
+            format_optional_i64(box_info.dry_state)
+        ));
+        for slot in &box_info.slots {
+            lines.push(format!(
+                "  Slot {}: inserted={} filament_inserted={} rfid_state={} from_rfid={}",
+                slot.index,
+                format_optional_bool(slot.inserted),
+                format_optional_bool(slot.filament_inserted),
+                format_optional_i64(slot.rfid_state),
+                format_optional_bool(slot.from_rfid)
+            ));
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn box_online_label(online: Option<bool>) -> &'static str {
+    match online {
+        Some(true) => "online",
+        Some(false) => "offline",
+        None => "unknown",
+    }
+}
+
+fn format_auto_refill(slots: Option<&[u8]>) -> String {
+    match slots {
+        None => "unavailable".to_string(),
+        Some([]) => "none".to_string(),
+        Some(slots) => slots
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+fn format_humidity(value: Option<f64>) -> String {
+    match value {
+        Some(value) => format!("{} %", format_number(value)),
+        None => "unavailable".to_string(),
+    }
+}
+
+fn format_optional_number(value: Option<u8>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => "unavailable".to_string(),
+    }
+}
+
+fn format_optional_i64(value: Option<i64>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => "unavailable".to_string(),
+    }
+}
+
+fn format_optional_bool(value: Option<bool>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => "unavailable".to_string(),
     }
 }
 

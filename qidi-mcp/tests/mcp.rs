@@ -1,3 +1,5 @@
+mod support;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -11,6 +13,7 @@ use qidi_mcp::model::{
 };
 use qidi_mcp::services::{PrinterStatusService, ProfileListService, Services};
 use serde_json::{Value, json};
+use support::{ScriptedResponse, ScriptedServer, TempConfig};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 fn serve_command() -> Command {
@@ -449,6 +452,15 @@ async fn tools_list_exposes_exact_read_only_tools() {
                     }
                 },
                 {
+                    "name": "box_status",
+                    "description": "Read QIDI Box telemetry from the configured printer.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }
+                },
+                {
                     "name": "profiles_list",
                     "description": "List local QIDI Studio and OrcaSlicer profiles.",
                     "inputSchema": {
@@ -591,6 +603,129 @@ async fn tools_return_injected_service_data() {
     stop_server(writer, reader, task).await;
 }
 
+const READY_INFO: &str = r#"{"result":{"klippy_connected":true,"klippy_state":"ready","warnings":[],"failed_components":[]}}"#;
+const BOX_OBJECTS: &str = r#"{"result":{"objects":["print_stats","box_extras"]}}"#;
+const BOX_QUERY_PATH: &str = "/printer/objects/query?box_extras=boxes,loaded_slot,auto_refill";
+
+fn observed_box_query() -> String {
+    let slots = serde_json::to_string(&json!([
+        {"index": 0, "info_from_rfid": 0, "read_rfid_state": 0},
+        {"index": 1, "info_from_rfid": 0, "read_rfid_state": 0},
+        {"index": 2, "info_from_rfid": 0, "read_rfid_state": 0},
+        {"index": 3, "info_from_rfid": 0, "read_rfid_state": 0},
+    ]))
+    .expect("serialize slots");
+    format!(
+        r#"{{"result":{{"status":{{"box_extras":{{"boxes":[
+        {{"is_online":1,"aht20_temp":24.48,"aht20_humidity":31,"box_target_temp":0,"dry_state":0,"box_inserted_0":1,"box_inserted_1":0,"box_inserted_2":0,"box_inserted_3":0,"filament_inserted_0":1,"filament_inserted_1":0,"filament_inserted_2":0,"filament_inserted_3":0,"slots":{slots}}},
+        {{"is_online":0}},
+        {{"is_online":0}},
+        {{"is_online":0}}
+        ],"loaded_slot":"slot16","auto_refill":[]}}}}}}}}"#
+    )
+}
+
+fn expected_box_status() -> Value {
+    json!({
+        "available": true,
+        "loaded_slot": null,
+        "auto_refill": [],
+        "boxes": [
+            {
+                "index": 0,
+                "online": true,
+                "temperature": 24.48,
+                "humidity": 31.0,
+                "target": 0.0,
+                "dry_state": 0,
+                "slots": [
+                    {
+                        "index": 0,
+                        "inserted": true,
+                        "filament_inserted": true,
+                        "rfid_state": 0,
+                        "from_rfid": false
+                    },
+                    {
+                        "index": 1,
+                        "inserted": false,
+                        "filament_inserted": false,
+                        "rfid_state": 0,
+                        "from_rfid": false
+                    },
+                    {
+                        "index": 2,
+                        "inserted": false,
+                        "filament_inserted": false,
+                        "rfid_state": 0,
+                        "from_rfid": false
+                    },
+                    {
+                        "index": 3,
+                        "inserted": false,
+                        "filament_inserted": false,
+                        "rfid_state": 0,
+                        "from_rfid": false
+                    }
+                ]
+            }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn box_status_tool_returns_synthetic_telemetry_without_arguments() {
+    let body = observed_box_query();
+    let server = ScriptedServer::start(move |request| match request.path.as_str() {
+        "/server/info" => ScriptedResponse::json("200 OK", READY_INFO),
+        "/printer/objects/list" => ScriptedResponse::json("200 OK", BOX_OBJECTS),
+        BOX_QUERY_PATH => ScriptedResponse::json("200 OK", body.clone()),
+        _ => ScriptedResponse::json("404 Not Found", r#"{"error":{"code":404}}"#),
+    });
+    let config = TempConfig::new(&format!(
+        "[printer]\nbase_url = \"{}\"\ntimeout_ms = 2000\n",
+        server.base_url()
+    ));
+    let services = Services::local(config.path());
+    let (mut writer, mut reader, task) = start_injected_server(services).await;
+
+    let response = send_request(
+        &mut writer,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "box_status"}
+        }),
+    )
+    .await;
+    assert_structured_tool_result(&response, &expected_box_status());
+
+    let empty_arguments = send_request(
+        &mut writer,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "box_status", "arguments": {}}
+        }),
+    )
+    .await;
+    assert_structured_tool_result(&empty_arguments, &expected_box_status());
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    assert_eq!(requests[0].path, "/server/info");
+    assert_eq!(requests[1].path, "/printer/objects/list");
+    assert_eq!(requests[2].path, BOX_QUERY_PATH);
+    server.assert_read_only();
+
+    stop_server(writer, reader, task).await;
+}
+
 struct CountingPrinterStatus {
     calls: Arc<AtomicUsize>,
 }
@@ -640,6 +775,9 @@ async fn tools_reject_caller_supplied_urls_paths_and_commands() {
         ("printer_status", "url", "http://192.0.2.1:7125"),
         ("printer_status", "path", "/tmp/private-profiles"),
         ("printer_status", "command", "systemctl restart moonraker"),
+        ("box_status", "url", "http://192.0.2.1:7125"),
+        ("box_status", "path", "/tmp/private-box"),
+        ("box_status", "command", "systemctl restart moonraker"),
         ("profiles_list", "url", "file:///etc/passwd"),
         ("profiles_list", "path", "/Users/example/profiles"),
         ("profiles_list", "command", "python3 -c print(1)"),
