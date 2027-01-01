@@ -980,3 +980,298 @@ fn synthetic_config_preserves_array_order_for_comparison() {
         json!(["third", "second", "first"])
     );
 }
+
+fn preset_failure_message(
+    result: Result<qidi_mcp::profiles::EffectivePreset, Error>,
+    case: &str,
+) -> String {
+    match result {
+        Ok(_) => panic!("{case} must fail without a partial effective preset"),
+        Err(error) => {
+            assert!(
+                matches!(&error, Error::Preset { .. }),
+                "{case} must report a structured preset failure, got: {:?}",
+                error
+            );
+            assert_eq!(error.kind(), "preset", "{case} failure kind");
+            error.message().to_string()
+        }
+    }
+}
+
+#[test]
+fn synthetic_config_cross_kind_parent_fails_as_missing_parent() {
+    let dir = TempDir::new();
+    let qidi_root = dir.path().join("qidi-user");
+    let orca_root = dir.path().join("orca-user");
+    fs::create_dir_all(&qidi_root).expect("create synthetic qidi root");
+    write_preset(
+        &orca_root,
+        "machine/Machine Only Parent.json",
+        &json!({
+            "type": "machine",
+            "name": "Machine Only Parent",
+            "from": "User",
+            "instantiation": "true",
+            "nozzle_temperature": 210
+        }),
+    );
+    write_preset(
+        &orca_root,
+        "process/Cross Kind Child.json",
+        &json!({
+            "type": "process",
+            "name": "Cross Kind Child",
+            "from": "User",
+            "inherits": "Machine Only Parent",
+            "speed": 120
+        }),
+    );
+
+    let profiles =
+        synthetic_profile_config(dir.path(), &[qidi_root.as_path()], &[orca_root.as_path()]);
+    let env = synthetic_env(dir.path());
+
+    let parent = resolve_effective_preset(
+        &profiles,
+        &env,
+        &ProfileSelector {
+            slicer: Slicer::OrcaSlicer,
+            kind: PresetKind::Machine,
+            origin: Some(PresetOrigin::User),
+            id: "machine/Machine Only Parent".to_string(),
+        },
+    )
+    .expect("the parent name exists and resolves in its own kind");
+    assert_eq!(parent.values, json!({ "nozzle_temperature": 210 }));
+
+    let message = preset_failure_message(
+        resolve_effective_preset(
+            &profiles,
+            &env,
+            &process_selector("process/Cross Kind Child"),
+        ),
+        "cross-kind parent reference",
+    );
+    assert_eq!(
+        message,
+        "preset inherits from missing parent: Machine Only Parent"
+    );
+    assert!(!message.contains(&dir.path().display().to_string()));
+}
+
+#[test]
+fn synthetic_config_missing_parent_fails_without_partial_result() {
+    let dir = TempDir::new();
+    let qidi_root = dir.path().join("qidi-user");
+    let orca_root = dir.path().join("orca-user");
+    fs::create_dir_all(&qidi_root).expect("create synthetic qidi root");
+    write_preset(
+        &orca_root,
+        "process/Missing Parent Child.json",
+        &json!({
+            "type": "process",
+            "name": "Missing Parent Child",
+            "from": "User",
+            "inherits": "Absent Parent",
+            "speed": 150,
+            "partial_candidate": true
+        }),
+    );
+
+    let profiles =
+        synthetic_profile_config(dir.path(), &[qidi_root.as_path()], &[orca_root.as_path()]);
+    let env = synthetic_env(dir.path());
+
+    let message = preset_failure_message(
+        resolve_effective_preset(
+            &profiles,
+            &env,
+            &process_selector("process/Missing Parent Child"),
+        ),
+        "missing parent",
+    );
+    assert_eq!(
+        message,
+        "preset inherits from missing parent: Absent Parent"
+    );
+    assert!(!message.contains(&dir.path().display().to_string()));
+}
+
+#[test]
+fn synthetic_config_cycles_fail_without_partial_result() {
+    let dir = TempDir::new();
+    let qidi_root = dir.path().join("qidi-user");
+    let orca_root = dir.path().join("orca-user");
+    fs::create_dir_all(&qidi_root).expect("create synthetic qidi root");
+    write_preset(
+        &orca_root,
+        "process/Self Cycle.json",
+        &json!({
+            "type": "process",
+            "name": "Self Cycle",
+            "from": "User",
+            "inherits": "Self Cycle",
+            "speed": 100
+        }),
+    );
+    write_preset(
+        &orca_root,
+        "process/Cycle A.json",
+        &json!({
+            "type": "process",
+            "name": "Cycle A",
+            "from": "User",
+            "inherits": "Cycle B",
+            "speed": 110
+        }),
+    );
+    write_preset(
+        &orca_root,
+        "process/Cycle B.json",
+        &json!({
+            "type": "process",
+            "name": "Cycle B",
+            "from": "User",
+            "inherits": "Cycle A",
+            "speed": 120
+        }),
+    );
+
+    let profiles =
+        synthetic_profile_config(dir.path(), &[qidi_root.as_path()], &[orca_root.as_path()]);
+    let env = synthetic_env(dir.path());
+
+    for id in ["process/Self Cycle", "process/Cycle A", "process/Cycle B"] {
+        let message = preset_failure_message(
+            resolve_effective_preset(&profiles, &env, &process_selector(id)),
+            id,
+        );
+        assert_eq!(message, "preset has a cyclic inheritance chain", "{id}");
+        assert!(!message.contains(&dir.path().display().to_string()));
+    }
+}
+
+#[test]
+fn synthetic_config_ambiguous_parent_fails_without_partial_result() {
+    let dir = TempDir::new();
+    let qidi_root = dir.path().join("qidi-user");
+    let orca_primary = dir.path().join("orca-user-primary");
+    let orca_secondary = dir.path().join("orca-user-secondary");
+    fs::create_dir_all(&qidi_root).expect("create synthetic qidi root");
+    write_preset(
+        &orca_primary,
+        "process/Parent One.json",
+        &json!({
+            "type": "process",
+            "name": "Shared Parent",
+            "from": "User",
+            "instantiation": "false",
+            "speed": 10
+        }),
+    );
+    write_preset(
+        &orca_secondary,
+        "process/Parent Two.json",
+        &json!({
+            "type": "process",
+            "name": "Shared Parent",
+            "from": "User",
+            "instantiation": "false",
+            "speed": 20
+        }),
+    );
+    write_preset(
+        &orca_primary,
+        "process/Ambiguous Child.json",
+        &json!({
+            "type": "process",
+            "name": "Ambiguous Child",
+            "from": "User",
+            "inherits": "Shared Parent",
+            "speed": 100
+        }),
+    );
+
+    let profiles = synthetic_profile_config(
+        dir.path(),
+        &[qidi_root.as_path()],
+        &[orca_primary.as_path(), orca_secondary.as_path()],
+    );
+    assert_eq!(profiles.qidi_studio_roots().len(), 1);
+    assert_eq!(profiles.orca_slicer_roots().len(), 2);
+    let env = synthetic_env(dir.path());
+
+    let message = preset_failure_message(
+        resolve_effective_preset(
+            &profiles,
+            &env,
+            &process_selector("process/Ambiguous Child"),
+        ),
+        "ambiguous parent",
+    );
+    assert_eq!(
+        message,
+        "preset inherits from ambiguous parent: Shared Parent"
+    );
+    assert!(!message.contains(&dir.path().display().to_string()));
+}
+
+#[test]
+fn synthetic_config_malformed_json_fails_without_partial_result() {
+    let dir = TempDir::new();
+    let qidi_root = dir.path().join("qidi-user");
+    let orca_root = dir.path().join("orca-user");
+    fs::create_dir_all(&qidi_root).expect("create synthetic qidi root");
+    write_raw(
+        &orca_root,
+        "process/Malformed Selected.json",
+        "{ not valid json SECRET_RAW_MARKER",
+    );
+    write_raw(
+        &orca_root,
+        "process/Broken Parent.json",
+        "{ not valid json SECRET_RAW_MARKER",
+    );
+    write_preset(
+        &orca_root,
+        "process/Broken Child.json",
+        &json!({
+            "type": "process",
+            "name": "Broken Child",
+            "from": "User",
+            "inherits": "Broken Parent",
+            "speed": 100
+        }),
+    );
+
+    let profiles =
+        synthetic_profile_config(dir.path(), &[qidi_root.as_path()], &[orca_root.as_path()]);
+    let env = synthetic_env(dir.path());
+    let temp_root = dir.path().display().to_string();
+
+    let selected_message = preset_failure_message(
+        resolve_effective_preset(
+            &profiles,
+            &env,
+            &process_selector("process/Malformed Selected"),
+        ),
+        "malformed selected preset",
+    );
+    assert_eq!(selected_message, "unknown profile selection");
+    assert!(!selected_message.contains(&temp_root));
+    assert!(!selected_message.contains("SECRET_RAW_MARKER"));
+    assert!(!selected_message.contains("not valid json"));
+
+    let child_message = preset_failure_message(
+        resolve_effective_preset(&profiles, &env, &process_selector("process/Broken Child")),
+        "malformed parent",
+    );
+    assert_eq!(
+        child_message,
+        "preset inherits from missing parent: Broken Parent"
+    );
+    assert!(!child_message.contains(&temp_root));
+    assert!(!child_message.contains("SECRET_RAW_MARKER"));
+    assert!(!child_message.contains("not valid json"));
+}
